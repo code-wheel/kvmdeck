@@ -14,6 +14,16 @@ you get a web page. kvmdeck is a small native program that talks to the KVM's ow
 - **PiKVM:** the Comet's server is a fork of PiKVM's, and kvmdeck uses the interface PiKVM documents, so
   it should work there too. Nobody has tried it yet.
 
+## Install
+
+On Linux (x86-64, glibc 2.34 or newer: Ubuntu 22.04, Debian 12, Fedora 35 and later), copy and run:
+
+```
+mkdir -p ~/.local/bin && curl -fL -o ~/.local/bin/kvmdeck https://github.com/mowens3/kvmdeck/releases/latest/download/kvmdeck-x86_64-linux && chmod +x ~/.local/bin/kvmdeck && ~/.local/bin/kvmdeck --version
+```
+
+Or build it yourself: see Build below.
+
 ## Use
 
 ```
