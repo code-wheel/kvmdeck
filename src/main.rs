@@ -6,6 +6,7 @@ mod keys;
 mod probe;
 mod report;
 mod share;
+mod update;
 mod view;
 
 use std::io::Read;
@@ -33,6 +34,9 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
   kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2 ...); join names with +
                                 to press them together (ControlLeft+AltLeft+Delete, AltLeft+Tab, MetaLeft)
   kvmdeck release HOST          let go of every key on the far computer (for a key that is stuck down)
+
+  kvmdeck update                fetch the newest build and put it in place of this one (checked against the
+                                release page's checksum; the build in place is kept as kvmdeck.previous)
 
   --hold MS           how long each key stays down (default 40)
   --gap MS            the pause after each key comes up (default 20)
@@ -153,6 +157,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             }
             view::run(host, kvm.clipboard(), skip_ways)
         }
+        ["update"] => update::run(),
         ["report", host] => report::run(host, type_it, &STOP),
         ["share-login", host, target] => {
             conn::Kvm::open(host)?.share_login(target)?;

@@ -29,6 +29,15 @@ On Linux (x86-64, glibc 2.34 or newer: Ubuntu 22.04, Debian 12, Fedora 35 and la
 mkdir -p ~/.local/bin && curl -fL -o ~/.local/bin/kvmdeck https://github.com/mowens3/kvmdeck/releases/latest/download/kvmdeck-x86_64-linux && chmod +x ~/.local/bin/kvmdeck && ~/.local/bin/kvmdeck --version
 ```
 
+After that, updating is one short command:
+
+```
+kvmdeck update
+```
+
+It fetches the newest build, checks it against the checksum the release page states, makes sure it runs, and
+only then puts it in place. The build that was in place is kept beside it as `kvmdeck.previous`.
+
 Or build it yourself: see Build below.
 
 ## Use

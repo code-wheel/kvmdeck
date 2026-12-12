@@ -394,3 +394,86 @@ fn a_sign_in_can_be_passed_to_another_computer_over_ssh_without_the_password() {
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("Permission denied (publickey)."), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// A stand-in for the release page: says which build is newest and its checksum, and hands that build out.
+fn release_page(build: Vec<u8>, stated: String) -> String {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let at = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let base = at.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") && std::io::Read::read(&mut stream, &mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let body = if head.starts_with(b"GET /releases") {
+                serde_json::json!([{ "tag_name": "v9.9.9", "prerelease": false, "assets": [
+                    { "name": "kvmdeck-x86_64-linux", "browser_download_url": format!("{base}/build"), "digest": format!("sha256:{stated}") }] }])
+                .to_string()
+                .into_bytes()
+            } else {
+                build.clone()
+            };
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            std::io::Write::write_all(&mut stream, head.as_bytes()).and_then(|()| std::io::Write::write_all(&mut stream, &body)).ok();
+        }
+    });
+    format!("{at}/releases")
+}
+
+fn sha256_of(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A copy of the real program in a folder of its own, as if installed there, and a run of its `update`.
+fn installed_copy() -> (std::path::PathBuf, Vec<u8>) {
+    let installed = settings().join("kvmdeck");
+    std::fs::copy(env!("CARGO_BIN_EXE_kvmdeck"), &installed).unwrap();
+    let bytes = std::fs::read(&installed).unwrap();
+    (installed, bytes)
+}
+
+fn update(installed: &std::path::Path, from: &str) -> (i32, String) {
+    let out = Command::new(installed).arg("update").env("KVMDECK_UPDATE_FROM", from).output().unwrap();
+    (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+#[test]
+fn update_fetches_the_newest_build_checks_it_and_keeps_the_old_one() {
+    let (installed, old) = installed_copy();
+    let new_build = b"#!/bin/sh\necho 'kvmdeck 9.9.9 (pretend)'\n".to_vec();
+    let (code, said) = update(&installed, &release_page(new_build.clone(), sha256_of(&new_build)));
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("updated to kvmdeck 9.9.9 (pretend)"), "{said}");
+    assert_eq!(std::fs::read(&installed).unwrap(), new_build, "the new build should be in place");
+    assert_eq!(std::fs::metadata(&installed).unwrap().permissions().mode() & 0o111, 0o111, "and it should be runnable");
+    assert_eq!(std::fs::read(installed.with_extension("previous")).unwrap(), old, "the build that was in place should be kept");
+    assert!(!installed.with_extension("new").exists(), "nothing half-done should be left behind");
+}
+
+#[test]
+fn update_changes_nothing_when_the_build_does_not_match_its_checksum_or_does_not_run() {
+    let (installed, old) = installed_copy();
+    let new_build = b"#!/bin/sh\necho 'kvmdeck 9.9.9 (pretend)'\n".to_vec();
+    let (code, said) = update(&installed, &release_page(new_build, sha256_of(b"something else")));
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("does not match the checksum"), "{said}");
+    assert_eq!(std::fs::read(&installed).unwrap(), old, "a build that fails its checksum must never be put in place");
+
+    let broken = b"#!/bin/sh\nexit 3\n".to_vec();
+    let (code, said) = update(&installed, &release_page(broken.clone(), sha256_of(&broken)));
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("does not run on this computer"), "{said}");
+    assert_eq!(std::fs::read(&installed).unwrap(), old, "a build that does not run must never be put in place");
+    assert!(!installed.with_extension("new").exists() && !installed.with_extension("previous").exists());
+}
+
+#[test]
+fn update_says_so_when_this_is_already_the_newest_build() {
+    let (installed, old) = installed_copy();
+    let (code, said) = update(&installed, &release_page(old.clone(), sha256_of(&old)));
+    assert_eq!((code, said.trim()), (0, "already the newest build"));
+    assert_eq!(std::fs::read(&installed).unwrap(), old);
+}
