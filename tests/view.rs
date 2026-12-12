@@ -158,6 +158,11 @@ fn assert_picture(window: &Window) {
     }
 }
 
+/// The megabits a second the title reports for the picture.
+fn megabits(title: &str) -> f64 {
+    title.split(" Mbit/s").next().and_then(|before| before.rsplit(", ").next()).and_then(|number| number.parse().ok()).unwrap_or(0.0)
+}
+
 fn keys(fake: &Fake) -> Vec<(String, bool)> {
     fake.events()
 }
@@ -185,8 +190,13 @@ fn the_window_shows_the_picture_and_carries_keys_and_mouse_and_lets_go_when_it_l
 
     // The picture comes live, and is the far screen's: four plain blocks, read back from this screen.
     let (_, _, w, h) = window.place();
-    assert!(window.title().contains(", live"), "the picture should be the live one: {}", window.title());
-    assert_eq!(fake.seen.lock().unwrap().pictures_served, 0, "with a live picture, no stills should be asked for");
+    assert!(window.title().contains(", live H.264, "), "the picture should be the KVM's H.264 video: {}", window.title());
+    assert!(window.title().contains(" Mbit/s"), "the title should say how much data the picture takes: {}", window.title());
+    {
+        let seen = fake.seen.lock().unwrap();
+        assert!(seen.video_frames_sent > 0);
+        assert_eq!((seen.live_pictures_sent, seen.pictures_served), (0, 0), "with H.264 video, neither the JPEG run nor stills should be asked for");
+    }
     assert_picture(&window);
 
     // A plain key: down, then up.
@@ -341,12 +351,16 @@ fn a_sign_in_that_ran_out_ends_the_window_with_a_plain_message() {
 #[ignore = "opens a window: run it with e2e/view-test.sh"]
 fn a_kvm_with_no_live_picture_is_asked_for_stills_instead() {
     let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    fake.video.store(false, std::sync::atomic::Ordering::SeqCst);
     fake.live.store(false, std::sync::atomic::Ordering::SeqCst);
     sign_in(&fake, &dir);
     let window = Window::open(&fake, &dir);
     assert!(window.title().contains(", stills"), "with no live picture the title should say stills: {}", window.title());
     wait_for("a few stills", 5, || fake.seen.lock().unwrap().pictures_served >= 3);
-    assert_eq!(fake.seen.lock().unwrap().live_pictures_sent, 0);
+    {
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!((seen.live_pictures_sent, seen.video_frames_sent), (0, 0), "a KVM with neither must not have sent either");
+    }
     assert_picture(&window);
     // and the keyboard works all the same
     window.input(&["key", "a"]);
@@ -362,7 +376,7 @@ fn a_dropped_connection_comes_back_by_itself_and_nothing_stale_is_sent() {
     window.input(&["key", "a"]);
     window.input(&["keydown", "Shift_L"]);
     wait_for("KeyA, then Shift down", 5, || keys(&fake) == vec![key("KeyA", true), key("KeyA", false), key("ShiftLeft", true)]);
-    let pictures_before = fake.seen.lock().unwrap().live_pictures_sent;
+    let pictures_before = fake.seen.lock().unwrap().video_frames_sent;
 
     // The network drops: every connection goes, with no goodbye, and for a while the KVM lets nobody back in.
     // Shift is still down here.
@@ -375,7 +389,7 @@ fn a_dropped_connection_comes_back_by_itself_and_nothing_stale_is_sent() {
     fake.letting_in.store(true, std::sync::atomic::Ordering::SeqCst);
     wait_for("a new session", 10, || fake.seen.lock().unwrap().sessions_opened == 2);
     wait_for("the window to say it is back", 10, || window.title().contains("go to the far computer"));
-    wait_for("the live picture to come back", 10, || fake.seen.lock().unwrap().live_pictures_sent > pictures_before + 5);
+    wait_for("the video to come back", 10, || fake.seen.lock().unwrap().video_frames_sent > pictures_before + 5);
 
     // The real server let go of Shift when the old session ended. Its release here is old news: not sent.
     window.input(&["keyup", "Shift_L"]);
@@ -510,4 +524,22 @@ fn a_clipboard_helper_that_cannot_start_does_not_stop_the_window() {
     wait_for("the title to say why the clipboard is not shared", 10, || window.title().contains("clipboard not shared: no such computer"));
     window.input(&["key", "a"]);
     wait_for("KeyA down and up", 5, || keys(&fake) == vec![key("KeyA", true), key("KeyA", false)]);
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn a_kvm_with_no_video_route_shows_its_run_of_jpegs() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    fake.video.store(false, std::sync::atomic::Ordering::SeqCst);
+    sign_in(&fake, &dir);
+    let window = Window::open(&fake, &dir);
+    wait_for("the title to say the picture is the JPEG run", 10, || window.title().contains(", live JPEG, "));
+    // The run of JPEGs is heavy enough to show up in the title's count of megabits a second.
+    // (The stand-in's H.264 of a screen that never changes is only a few bytes a frame.)
+    wait_for("the title to say how much data the picture takes", 5, || megabits(&window.title()) > 0.0);
+    assert!(window.title().contains("(no H.264: "), "the title should say why the better way is not in use: {}", window.title());
+    assert_picture(&window);
+    let seen = fake.seen.lock().unwrap();
+    assert!(seen.live_pictures_sent > 0);
+    assert_eq!((seen.video_frames_sent, seen.pictures_served), (0, 0));
 }

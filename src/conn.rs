@@ -248,10 +248,8 @@ impl Kvm {
         }
     }
 
-    /// Open the live channel and wait until the server says it is ready for events.
-    /// `picture`: ask the KVM to keep its picture running for as long as this channel is open.
-    /// Returns the channel and the server's version as it states it.
-    pub fn channel(&self, picture: bool) -> Result<(Channel, String), String> {
+    /// Open a WebSocket to the KVM at `path`, signed in with the kept token.
+    fn socket(&self, path: &str) -> Result<Channel, String> {
         let token = self.token()?;
         let address = if self.host.contains(':') { self.host.clone() } else { format!("{}:443", self.host) };
         let to = address.to_socket_addrs().ok().and_then(|mut found| found.next()).ok_or(format!("cannot find {}", self.host))?;
@@ -260,14 +258,23 @@ impl Kvm {
         tcp.set_nodelay(true).ok();
         let name = ServerName::try_from(self.host.split(':').next().unwrap_or(&self.host).to_string()).map_err(|e| e.to_string())?;
         let session = ClientConnection::new(self.tls.clone(), name).map_err(|e| e.to_string())?;
-        let mut request = format!("wss://{}/api/ws?stream={}", self.host, picture as u8).into_client_request().map_err(|e| e.to_string())?;
+        let mut request = format!("wss://{}{path}", self.host).into_client_request().map_err(|e| e.to_string())?;
         request.headers_mut().insert("Cookie", format!("auth_token={token}").parse().map_err(|_| "the kept token is not usable: sign in again")?);
-        let (mut socket, _) = tungstenite::client(request, StreamOwned::new(session, tcp)).map_err(|e| match e {
+        let (socket, _) = tungstenite::client(request, StreamOwned::new(session, tcp)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) if matches!(r.status().as_u16(), 401 | 403) => {
                 format!("{SIGNED_OUT}. Run: kvmdeck login {}", self.host)
             }
-            other => format!("cannot open the live channel: {other}"),
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) => format!("the KVM answered {} at {path}", r.status().as_u16()),
+            other => format!("cannot open {path}: {other}"),
         })?;
+        Ok(socket)
+    }
+
+    /// Open the live channel and wait until the server says it is ready for events.
+    /// `picture`: ask the KVM to keep its picture running for as long as this channel is open.
+    /// Returns the channel and the server's version as it states it.
+    pub fn channel(&self, picture: bool) -> Result<(Channel, String), String> {
+        let mut socket = self.socket(&format!("/api/ws?stream={}", picture as u8))?;
         loop {
             match socket.read().map_err(|e| format!("the live channel closed before it was ready: {e}"))? {
                 Message::Text(text) => {
@@ -281,6 +288,78 @@ impl Kvm {
                 _ => {}
             }
         }
+    }
+
+    /// The KVM's H.264 video, over its own route for it (`/api/media/ws`). It first says what it can send;
+    /// we ask it to start, and then frames come one message each.
+    pub fn video(&self) -> Result<Video, String> {
+        let mut socket = self.socket("/api/media/ws")?;
+        loop {
+            match socket.read().map_err(|e| format!("the KVM's video route closed before it was ready: {e}"))? {
+                Message::Text(text) => {
+                    let event: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                    if event["event_type"] == "media" {
+                        if !event["event"]["video"]["h264"].is_object() {
+                            return Err("the KVM has no H.264 video to give".into());
+                        }
+                        break;
+                    }
+                }
+                Message::Close(_) => return Err("the KVM closed its video route".into()),
+                _ => {}
+            }
+        }
+        let start = serde_json::json!({ "event_type": "start", "event": { "type": "video", "format": "h264" } }).to_string();
+        socket.send(Message::Text(start)).map_err(|e| format!("cannot ask the KVM to start its video: {e}"))?;
+        // Short waits from here on, so a video that has gone quiet is noticed and checked on.
+        socket.get_mut().sock.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        Ok(Video { socket, quiet: 0 })
+    }
+}
+
+/// H.264 video from the KVM: one frame a message.
+pub struct Video {
+    socket: Channel,
+    /// How many waits in a row ended with nothing at all from the KVM.
+    quiet: u32,
+}
+
+/// What one message on the video route holds: a frame (is it a key frame, and its bytes), or something else.
+fn video_frame(message: &[u8]) -> Option<(bool, &[u8])> {
+    match message {
+        [1, key, frame @ ..] if !frame.is_empty() => Some((*key != 0, frame)),
+        _ => None,
+    }
+}
+
+impl Video {
+    /// The next frame: whether it is a key frame (one that needs no earlier frame), and its bytes. Waits for it.
+    pub fn next_frame(&mut self) -> Result<(bool, Vec<u8>), String> {
+        loop {
+            match self.socket.read() {
+                Ok(Message::Binary(message)) => {
+                    self.quiet = 0; // a frame, or the answer to our "are you there"
+                    if let Some((key, frame)) = video_frame(&message) {
+                        return Ok((key, frame.to_vec()));
+                    }
+                }
+                Ok(Message::Close(_)) => return Err("the KVM closed its video route".into()),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    // Nothing for a while. A still screen may send nothing, so ask whether the KVM is there.
+                    self.quiet += 1;
+                    if self.quiet > 3 || self.socket.send(Message::Binary(vec![0])).is_err() {
+                        return Err("the KVM's video went quiet".into());
+                    }
+                }
+                Err(e) => return Err(format!("the KVM's video stopped: {e}")),
+            }
+        }
+    }
+
+    /// Ask for a key frame: a frame that can be shown without the ones before it.
+    pub fn ask_for_key_frame(&mut self) {
+        self.socket.send(Message::Binary(vec![1])).ok();
     }
 }
 
@@ -387,6 +466,16 @@ mod tests {
         let f: Fingerprint = Sha256::digest(b"some certificate").into();
         assert_eq!(unhex(&hex(&f)), Some(f));
         assert_eq!(unhex(&format!("{}\n", hex(&f))), Some(f));
+    }
+
+    #[test]
+    fn a_video_message_is_a_frame_only_when_it_says_so() {
+        assert_eq!(video_frame(&[1, 1, 0, 0, 0, 1, 0x67]), Some((true, &[0, 0, 0, 1, 0x67][..])), "a key frame");
+        assert_eq!(video_frame(&[1, 0, 9, 9]), Some((false, &[9, 9][..])), "a frame that builds on the one before");
+        assert_eq!(video_frame(&[255]), None, "the answer to 'are you there' is not a frame");
+        assert_eq!(video_frame(&[1, 1]), None, "a frame with nothing in it is not a frame");
+        assert_eq!(video_frame(&[2, 1, 5]), None);
+        assert_eq!(video_frame(&[]), None);
     }
 
     #[test]

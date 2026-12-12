@@ -36,6 +36,8 @@ pub struct Seen {
     pub all: Vec<(String, serde_json::Value)>,
     pub pictures_served: usize,
     pub live_pictures_sent: usize,
+    pub video_frames_sent: usize,
+    pub key_frames_asked: usize,
     pub sessions_opened: usize,
 }
 
@@ -46,6 +48,8 @@ pub struct Fake {
     pub identity: Arc<Mutex<Arc<rustls::ServerConfig>>>,
     pub seen: Arc<Mutex<Seen>>,
     pub token_good: Arc<AtomicBool>,
+    /// Whether this KVM has H.264 video to give (`/api/media/ws`). When not, clients fall back to the JPEG run.
+    pub video: Arc<AtomicBool>,
     /// Whether this KVM has a live picture to give (`/streamer/stream`). When not, clients must ask for stills.
     pub live: Arc<AtomicBool>,
     /// Counts the times the test cut every open connection.
@@ -92,6 +96,8 @@ impl Fake {
         let port = listener.local_addr().unwrap().port();
         let (seen, token_good, stop) = (Arc::new(Mutex::new(Seen::default())), Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
         let (live, cuts, letting_in) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
+        let video = Arc::new(AtomicBool::new(true));
+        let video2 = video.clone();
         let (seen2, good2, stop2, live2, cuts2, letting2) = (seen.clone(), token_good.clone(), stop.clone(), live.clone(), cuts.clone(), letting_in.clone());
         let thread = std::thread::spawn(move || {
             while !stop2.load(Ordering::SeqCst) {
@@ -100,14 +106,14 @@ impl Fake {
                         stream.set_nonblocking(false).unwrap();
                         seen2.lock().unwrap().connections += 1;
                         let (tls, seen, good) = (identity2.lock().unwrap().clone(), seen2.clone(), good2.clone());
-                        let lines = Lines { live: live2.clone(), cuts: cuts2.clone(), letting_in: letting2.clone() };
+                        let lines = Lines { video: video2.clone(), live: live2.clone(), cuts: cuts2.clone(), letting_in: letting2.clone() };
                         std::thread::spawn(move || serve(stream, tls, seen, good, mode, lines));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
         });
-        Fake { port, fingerprint, identity, seen, token_good, live, cuts, letting_in, stop, thread: Some(thread) }
+        Fake { port, fingerprint, identity, seen, token_good, video, live, cuts, letting_in, stop, thread: Some(thread) }
     }
 
     /// Cut every open connection, as a network drop would. New ones are welcome straight away.
@@ -158,6 +164,7 @@ pub fn answer(stream: &mut impl Write, status: &str, body: &str) {
 
 /// The switches a test can flip while connections are open.
 pub struct Lines {
+    video: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     cuts: Arc<AtomicUsize>,
     letting_in: Arc<AtomicBool>,
@@ -213,6 +220,61 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", jpeg.len()).ok();
         s.write_all(&jpeg).ok();
         s.flush().ok();
+    } else if first.starts_with("GET /api/media/ws") {
+        if !signed_in {
+            return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
+        }
+        if !lines.video.load(Ordering::SeqCst) {
+            return answer(&mut s, "404 Not Found", r#"{"ok": false}"#);
+        }
+        let accept = tungstenite::handshake::derive_accept_key(header("sec-websocket-key").unwrap_or_default().as_bytes());
+        write!(s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").ok();
+        s.flush().ok();
+        s.sock.set_read_timeout(Some(Duration::from_millis(5))).ok();
+        let cuts_at_start = lines.cuts.load(Ordering::SeqCst);
+        let mut ws = WebSocket::from_raw_socket(s, Role::Server, None);
+        // Like the real server: first what it can send, then, once asked to start, one frame a message:
+        // a 1, then whether it is a key frame, then the H.264 bytes.
+        ws.send(Message::Text(r#"{"event_type": "media", "event": {"video": {"h264": {"profile_level_id": "42E01F"}}}}"#.into())).ok();
+        let far_screen = openh264::formats::YUVBuffer::from_rgb_source(openh264::formats::RgbSliceU8::new(
+            &picture_rgb(),
+            (PICTURE_SIZE.0 as usize, PICTURE_SIZE.1 as usize),
+        ));
+        let mut encoder: Option<openh264::encoder::Encoder> = None;
+        let (mut key_wanted, mut last_frame) = (true, Instant::now() - Duration::from_secs(1));
+        while token_good.load(Ordering::SeqCst) && lines.cuts.load(Ordering::SeqCst) == cuts_at_start {
+            match ws.read() {
+                Ok(Message::Text(text)) if text.contains(r#""start""#) => encoder = Some(openh264::encoder::Encoder::new().unwrap()),
+                Ok(Message::Binary(asked)) => match asked.first() {
+                    Some(0) => drop(ws.send(Message::Binary(vec![255]))), // "are you there": yes
+                    Some(1) => {
+                        key_wanted = true;
+                        seen.lock().unwrap().key_frames_asked += 1;
+                    }
+                    _ => {}
+                },
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(_) => {}
+            }
+            if let Some(encoder) = encoder.as_mut().filter(|_| last_frame.elapsed() >= Duration::from_millis(33)) {
+                if key_wanted {
+                    encoder.force_intra_frame();
+                }
+                let frame = encoder.encode(&far_screen).unwrap().to_vec();
+                last_frame = Instant::now();
+                if frame.is_empty() {
+                    continue; // the encoder had nothing new to say about an unchanged screen
+                }
+                let mut message = vec![1, key_wanted as u8];
+                message.extend(frame);
+                if ws.send(Message::Binary(message)).is_err() {
+                    break;
+                }
+                key_wanted = false;
+                seen.lock().unwrap().video_frames_sent += 1;
+            }
+        }
     } else if first.starts_with("GET /streamer/stream") {
         if !signed_in {
             return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
@@ -322,7 +384,8 @@ pub fn pairs(list: &[(&str, bool)]) -> Vec<(String, bool)> {
 pub const PICTURE_SIZE: (u16, u16) = (320, 180);
 pub const PICTURE_BLOCKS: [[u8; 3]; 4] = [[220, 30, 30], [30, 200, 30], [30, 30, 220], [240, 240, 240]]; // top left, top right, bottom left, bottom right
 
-pub fn picture() -> Vec<u8> {
+/// The far screen as plain dots: three bytes each, red green blue.
+pub fn picture_rgb() -> Vec<u8> {
     let (w, h) = (PICTURE_SIZE.0 as usize, PICTURE_SIZE.1 as usize);
     let mut rgb = Vec::with_capacity(w * h * 3);
     for y in 0..h {
@@ -330,6 +393,12 @@ pub fn picture() -> Vec<u8> {
             rgb.extend_from_slice(&PICTURE_BLOCKS[(y >= h / 2) as usize * 2 + (x >= w / 2) as usize]);
         }
     }
+    rgb
+}
+
+/// The far screen as a JPEG.
+pub fn picture() -> Vec<u8> {
+    let rgb = picture_rgb();
     let mut jpeg = Vec::new();
     jpeg_encoder::Encoder::new(&mut jpeg, 95).encode(&rgb, PICTURE_SIZE.0, PICTURE_SIZE.1, jpeg_encoder::ColorType::Rgb).unwrap();
     jpeg

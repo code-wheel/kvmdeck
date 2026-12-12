@@ -18,6 +18,7 @@ use winit::window::{Window, WindowId};
 
 use crate::conn::{self, Channel, Kvm};
 use crate::input::{self, Held};
+use openh264::formats::YUVSource;
 
 /// One picture of the far screen, ready to draw: three bytes a dot, red green blue.
 struct Frame {
@@ -44,8 +45,12 @@ enum Wake {
 struct Shared {
     frame: Option<Frame>,
     trouble: Option<String>,
-    /// The picture comes as a live run, not as stills asked for one by one.
-    live: bool,
+    /// How the picture comes: "live H.264", "live JPEG" or "stills".
+    source: &'static str,
+    /// Bytes of picture data taken in since the window last looked.
+    bytes: u64,
+    /// Why each better way of getting the picture was given up, for the title to show.
+    given_up: Vec<String>,
 }
 
 /// How one stretch of the live channel ended.
@@ -162,8 +167,58 @@ enum Live {
     },
 }
 
+/// Hands a picture (or the reason there is none) to the window, with how it came and how many bytes it took.
+/// False when the window is gone.
+type Publish<'a> = dyn Fn(Result<Frame, String>, &'static str, usize) -> bool + 'a;
+
+/// One way of getting the picture: runs for as long as that way works.
+type Show = fn(&Kvm, &Publish, &AtomicBool) -> Live;
+
+/// Shows the KVM's H.264 video for as long as it comes.
+fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
+    let mut video = match kvm.video() {
+        Ok(video) => video,
+        Err(why) if why.starts_with(conn::SIGNED_OUT) => return Live::SignedOut(why),
+        Err(why) => return Live::Broke { showed_pictures: false, none_here: why.starts_with("the KVM"), why },
+    };
+    let mut decoder = match openh264::decoder::Decoder::new() {
+        Ok(decoder) => decoder,
+        Err(e) => return Live::Broke { showed_pictures: false, none_here: true, why: format!("the KVM's video cannot be read here: {e}") },
+    };
+    let (mut showed_pictures, mut bad_in_a_row, mut bytes) = (false, 0, 0);
+    while !stop.load(Ordering::SeqCst) {
+        let frame = match video.next_frame() {
+            Ok((_, frame)) => frame,
+            Err(why) => return Live::Broke { showed_pictures, none_here: false, why },
+        };
+        bytes += frame.len();
+        let picture = match decoder.decode(&frame) {
+            Ok(Some(picture)) => picture,
+            Ok(None) => continue, // not a whole picture yet
+            Err(e) => {
+                // A frame that cannot be read spoils the ones that build on it: start again from a key frame.
+                bad_in_a_row += 1;
+                if bad_in_a_row > 30 {
+                    return Live::Broke { showed_pictures, none_here: false, why: format!("the KVM's video cannot be read: {e}") };
+                }
+                video.ask_for_key_frame();
+                continue;
+            }
+        };
+        bad_in_a_row = 0;
+        let (width, height) = picture.dimensions();
+        let mut rgb = vec![0; width * height * 3];
+        picture.write_rgb8(&mut rgb);
+        showed_pictures = true;
+        if !publish(Ok(Frame { width: width as u32, height: height as u32, rgb }), "live H.264", std::mem::take(&mut bytes)) {
+            break;
+        }
+    }
+    Live::Stopped
+}
+
 /// Shows the KVM's live picture for as long as it comes.
-fn show_live(kvm: &Kvm, publish: &impl Fn(Result<Frame, String>, bool) -> bool, stop: &AtomicBool) -> Live {
+fn show_live(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
     let mut pictures = match kvm.live_pictures() {
         Ok(pictures) => pictures,
         Err(why) if why.starts_with(conn::SIGNED_OUT) => return Live::SignedOut(why),
@@ -195,17 +250,21 @@ fn show_live(kvm: &Kvm, publish: &impl Fn(Result<Frame, String>, bool) -> bool, 
                 picture = newest.news.wait_timeout(picture, Duration::from_millis(200)).unwrap().0;
             }
         };
+        let mut bytes = 0;
         let frame = match next {
             None => {
                 newest.unwanted.store(true, Ordering::SeqCst);
                 return Live::Stopped;
             }
-            Some(jpeg) => jpeg.and_then(|jpeg| decode(&jpeg)),
+            Some(jpeg) => jpeg.and_then(|jpeg| {
+                bytes = jpeg.len();
+                decode(&jpeg)
+            }),
         };
         match frame {
             Ok(frame) => {
                 showed_pictures = true;
-                if !publish(Ok(frame), true) {
+                if !publish(Ok(frame), "live JPEG", bytes) {
                     newest.unwanted.store(true, Ordering::SeqCst);
                     return Live::Stopped;
                 }
@@ -221,11 +280,13 @@ fn show_live(kvm: &Kvm, publish: &impl Fn(Result<Frame, String>, bool) -> bool, 
 /// Keeps the window's picture fresh. First choice is the KVM's live picture. A KVM that has none, or whose
 /// live picture never starts, is asked for one still after another instead.
 fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<Wake>, stop: Arc<AtomicBool>) {
-    // Hand a picture (or the reason there is none) to the window. False when the window is gone.
-    let publish = |result: Result<Frame, String>, live: bool| -> bool {
+    // Hand a picture (or the reason there is none) to the window, with how it came and how many bytes it
+    // took to get. False when the window is gone.
+    let publish = |result: Result<Frame, String>, source: &'static str, bytes: usize| -> bool {
         {
             let mut shared = shared.lock().unwrap();
-            shared.live = live;
+            shared.source = source;
+            shared.bytes += bytes as u64;
             match result {
                 Ok(frame) => {
                     shared.frame = Some(frame);
@@ -236,37 +297,49 @@ fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProx
         }
         wake.send_event(Wake::Picture).is_ok()
     };
-    let mut tries_with_no_picture = 0;
-    while tries_with_no_picture < 3 {
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
-        match show_live(&kvm, &publish, &stop) {
-            Live::Stopped => return,
-            Live::SignedOut(why) => {
-                wake.send_event(Wake::Lost(why)).ok();
+    // Best first: H.264 video is a small fraction of the bytes of the others. Then the run of JPEGs.
+    // A way that the KVM does not have, or that never shows a picture in three tries, is given up on.
+    let ways: [(&'static str, Show); 2] = [("live H.264", show_video), ("live JPEG", show_live)];
+    for (name, show) in ways {
+        let mut tries_with_no_picture = 0;
+        while tries_with_no_picture < 3 {
+            if stop.load(Ordering::SeqCst) {
                 return;
             }
-            Live::Broke { showed_pictures, none_here, why } => {
-                tries_with_no_picture = if showed_pictures {
-                    0
-                } else if none_here {
-                    3
-                } else {
-                    tries_with_no_picture + 1
-                };
-                if tries_with_no_picture < 3 {
-                    if !publish(Err(why), true) {
-                        return;
+            match show(&kvm, &publish, &stop) {
+                Live::Stopped => return,
+                Live::SignedOut(why) => {
+                    wake.send_event(Wake::Lost(why)).ok();
+                    return;
+                }
+                Live::Broke { showed_pictures, none_here, why } => {
+                    tries_with_no_picture = if showed_pictures {
+                        0
+                    } else if none_here {
+                        3
+                    } else {
+                        tries_with_no_picture + 1
+                    };
+                    if tries_with_no_picture < 3 {
+                        if !publish(Err(why), name, 0) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    } else {
+                        // Say why, where it can be read: in the terminal now, and in the title from here on.
+                        let note = format!("no {}: {why}", name.trim_start_matches("live "));
+                        eprintln!("kvmdeck: {note}");
+                        shared.lock().unwrap().given_up.push(note);
                     }
-                    std::thread::sleep(Duration::from_millis(500));
                 }
             }
         }
     }
     while !stop.load(Ordering::SeqCst) {
         let began = Instant::now();
-        let still = kvm.snapshot().and_then(|jpeg| decode(&jpeg));
+        let jpeg = kvm.snapshot();
+        let bytes = jpeg.as_ref().map_or(0, Vec::len);
+        let still = jpeg.and_then(|jpeg| decode(&jpeg));
         let failed = still.is_err();
         if let Err(why) = &still {
             if why.starts_with(conn::SIGNED_OUT) {
@@ -274,7 +347,7 @@ fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProx
                 return;
             }
         }
-        if !publish(still, false) {
+        if !publish(still, "stills", bytes) {
             return; // the window is gone
         }
         std::thread::sleep(if failed { Duration::from_millis(500) } else { Duration::from_millis(15).saturating_sub(began.elapsed()) });
@@ -297,7 +370,11 @@ struct App {
     since: Instant,
     rate: u32,
     trouble: Option<String>,
-    live: bool,
+    source: &'static str,
+    /// Bytes of picture data in the second now being counted, and megabits a second over the last one.
+    bytes: u64,
+    megabits: f64,
+    given_up: Vec<String>,
     /// The live channel is down, and why. Nothing typed reaches the far computer until it is back.
     dropped: Option<String>,
     /// Why it ended, when that was not the user's choice.
@@ -343,7 +420,8 @@ impl App {
         let picture = match (&self.frame, &self.trouble) {
             (_, Some(why)) => format!("no picture: {why}"),
             (Some(frame), None) => {
-                format!("{}x{}, {} pictures a second, {}", frame.width, frame.height, self.rate, if self.live { "live" } else { "stills" })
+                let why_not_better = if self.given_up.is_empty() { String::new() } else { format!(" ({})", self.given_up.join("; ")) };
+                format!("{}x{}, {} pictures a second, {}, {:.1} Mbit/s{why_not_better}", frame.width, frame.height, self.rate, self.source, self.megabits)
             }
             (None, None) => "waiting for the first picture".to_string(),
         };
@@ -448,6 +526,10 @@ impl ApplicationHandler<Wake> for App {
                 self.retitle();
             }
             Wake::Clipboard(news) => {
+                match &news {
+                    Ok(()) => eprintln!("kvmdeck: clipboard shared with the far computer"),
+                    Err(why) => eprintln!("kvmdeck: clipboard not shared: {why}"),
+                }
                 self.clipboard = Some(news);
                 self.retitle();
             }
@@ -455,19 +537,28 @@ impl ApplicationHandler<Wake> for App {
                 if crate::STOP.load(Ordering::SeqCst) {
                     return self.finish(event_loop);
                 }
-                let (frame, trouble, live) = {
+                let (frame, trouble, source) = {
                     let mut shared = self.shared.lock().unwrap();
-                    (shared.frame.take(), shared.trouble.clone(), shared.live)
+                    self.bytes += std::mem::take(&mut shared.bytes);
+                    if shared.given_up.len() != self.given_up.len() {
+                        self.given_up = shared.given_up.clone();
+                    }
+                    (shared.frame.take(), shared.trouble.clone(), shared.source)
                 };
-                let changed = trouble != self.trouble || live != self.live || (frame.is_some() && self.frame.is_none());
-                self.live = live;
+                let changed = trouble != self.trouble || source != self.source || (frame.is_some() && self.frame.is_none());
+                if source != self.source && !source.is_empty() {
+                    eprintln!("kvmdeck: picture: {source}");
+                }
+                self.source = source;
                 self.trouble = trouble;
                 if let Some(frame) = frame {
                     self.frame = Some(frame);
                     self.pictures += 1;
                 }
                 if self.since.elapsed() >= Duration::from_secs(1) {
-                    self.rate = self.pictures;
+                    let seconds = self.since.elapsed().as_secs_f64();
+                    self.megabits = std::mem::take(&mut self.bytes) as f64 * 8.0 / 1e6 / seconds;
+                    self.rate = (self.pictures as f64 / seconds).round() as u32;
                     self.pictures = 0;
                     self.since = Instant::now();
                     self.retitle();
@@ -609,7 +700,10 @@ pub fn run(host: &str, clipboard: Option<String>) -> Result<(), String> {
         since: Instant::now(),
         rate: 0,
         trouble: None,
-        live: false,
+        source: "",
+        bytes: 0,
+        megabits: 0.0,
+        given_up: Vec::new(),
         dropped: None,
         ended: None,
         clipboard: None,
@@ -619,6 +713,9 @@ pub fn run(host: &str, clipboard: Option<String>) -> Result<(), String> {
     let tell = move |news: Result<(), String>| {
         wake.send_event(Wake::Clipboard(news)).ok();
     };
+    if clipboard.is_none() {
+        eprintln!("kvmdeck: clipboard not shared. To share it, open the window with: --clipboard YOU@FAR-COMPUTER");
+    }
     let _sharing = clipboard.and_then(|command| match crate::share::start(&command, tell.clone()) {
         Ok(sharing) => Some(sharing),
         Err(why) => {

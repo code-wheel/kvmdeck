@@ -9,8 +9,9 @@ you get a web page. kvmdeck is a small native program that talks to the KVM's ow
 
 - **Works today:** sign in; a window with the far screen's picture and your keyboard and mouse; type text;
   tap keys by name; let go of stuck keys.
-- **The picture is the KVM's live motion-JPEG run.** A KVM that has none is asked for one still after another
-  instead; the title bar says which you have. See [ROADMAP.md](ROADMAP.md).
+- **The picture is the KVM's H.264 video** when it has that, else its run of JPEGs, else one still after
+  another. The title bar says which you have, how many pictures a second, how many megabits a second, and
+  why a better way is not in use. See [ROADMAP.md](ROADMAP.md).
 - **If the connection drops, the window stays** and gets it back by itself.
 - **How far it is proven:** the tests run the real program, window included, against a stand-in KVM server.
   On a real Comet, sign-in and the window have worked from one Linux desktop (December 2026). Nothing has

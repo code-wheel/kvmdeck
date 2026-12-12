@@ -19,6 +19,7 @@ serde_json = "1"
 winit = "0.30"
 softbuffer = "0.4"
 zune-jpeg = "0.4"
+openh264 = "0.6"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 
 [dev-dependencies]

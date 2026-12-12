@@ -56,6 +56,13 @@ data on that: it counts keys never let go.
 - **No key is left down.** Stopped part-way (Ctrl+C, or asked to end), kvmdeck lets go of what it holds.
 - **Apache-2.0.** The client is written from the documented interface. It holds no code from the server.
 
+## Open
+
+- **The H.264 decoder.** kvmdeck builds OpenH264 from its source (BSD licence) into the program. Cisco pays
+  the H.264 patent fees only for the ready-made copies of OpenH264 that Cisco itself hands out, not for
+  copies built from source. Before a real release, decide: keep building it in, load Cisco's ready-made
+  copy at run time, or use the decoder the desktop already has.
+
 ## Tests
 
 - `cargo test`: 26 unit tests, and 16 end-to-end tests that run the real program against a stand-in KVM
@@ -93,11 +100,14 @@ data on that: it counts keys never let go.
    the window has the keyboard. One long-lived session. Every key and button that is down is let go when
    the window loses the keyboard, closes, or is stopped. Keys are sent by position. A key already down
    when the window gets the keyboard is not passed on.
-3. **Live video.** *Motion JPEG is built against the stand-in server; not yet seen on a real Comet.*
-   The picture is the KVM's `/streamer/stream`, the run of JPEGs uStreamer sends. One thread only reads, so
-   pictures never pile up unread; the newest one is drawn and older ones are skipped. A KVM with no such
-   run (or one that never starts) is asked for `/api/streamer/snapshot` stills instead, and the title bar
-   says which is in use. Still to do: H.264, which is lighter on the network.
+3. **Live video.** *Built against the stand-in server, which sends real H.264. On a real Comet the JPEG
+   run did not work for us (the window fell back to stills); H.264 has not been tried there yet.*
+   Three ways, best first. **H.264** over the KVM's own route for it (`/api/media/ws`): one frame a message,
+   decoded here with OpenH264; a small fraction of the bytes of the others. **The run of JPEGs**
+   (`/streamer/stream`, as uStreamer sends it): one thread only reads, so pictures never pile up unread, and
+   the newest is drawn. **Stills** (`/api/streamer/snapshot`), asked for one after another. A way the KVM
+   does not have, or that never shows a picture in three tries, is given up on, and the title and the
+   terminal say why. The title also shows pictures a second and megabits a second.
 4. **Staying connected.** *Built against the stand-in server.* When the live channel drops, the window stays,
    says so in its title, and opens a new session by itself. What was held before the drop is forgotten
    (the server lets go of it when a session ends) and what is typed during it is thrown away.
