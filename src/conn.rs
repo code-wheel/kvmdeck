@@ -209,8 +209,24 @@ impl Kvm {
         self.keep(&format!("{}.token", self.host), token)
     }
 
+    /// Put a GL.iNet KVM into the state where the standard video routes work. Two things, both read in its
+    /// open server code and both done by its own web page before it uses these routes:
+    ///
+    /// - `gl_webrtc=false`: by default it runs its own video pipeline for its web page, and while that is on
+    ///   the standard video program is not running at all: no H.264 route, no run of JPEGs.
+    /// - `video_format=0`: it can be left encoding H.265, and then the H.264 route stays silent.
+    ///
+    /// A KVM that knows neither setting ignores them, so the answer is not checked. (A sign-in that ran out
+    /// shows up on the very next request.)
+    fn use_the_standard_video(&self) -> Result<(), String> {
+        let url = format!("https://{}/api/streamer/set_params?gl_webrtc=false&video_format=0", self.host);
+        self.agent().post(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call().ok();
+        Ok(())
+    }
+
     /// The KVM's live picture: one JPEG after another over one long connection.
     pub fn live_pictures(&self) -> Result<LivePictures, String> {
+        self.use_the_standard_video()?;
         // Its own agent: no limit on how long the whole answer may take (it never ends), only on how long
         // the KVM may stay silent.
         let agent =
@@ -293,11 +309,7 @@ impl Kvm {
     /// The KVM's H.264 video, over its own route for it (`/api/media/ws`). It first says what it can send;
     /// we ask it to start, and then frames come one message each.
     pub fn video(&self) -> Result<Video, String> {
-        // A GL.iNet KVM can be set to encode H.265, and then its H.264 route stays silent. Its own web page
-        // switches it to H.264 (format 0) before using this route, so we do too. A KVM without this setting
-        // just says no, which is fine.
-        let url = format!("https://{}/api/streamer/set_params?video_format=0", self.host);
-        self.agent().post(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call().ok();
+        self.use_the_standard_video()?;
         let mut socket = self.socket("/api/media/ws")?;
         loop {
             match socket.read().map_err(|e| format!("the KVM's video route closed before it was ready: {e}"))? {

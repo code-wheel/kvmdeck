@@ -13,6 +13,8 @@ you get a web page. kvmdeck is a small native program that talks to the KVM's ow
   another. The title bar says which you have, how many pictures a second, how many megabits a second, and
   why a better way is not in use. See [ROADMAP.md](ROADMAP.md).
 - **If the connection drops, the window stays** and gets it back by itself.
+- **Close the KVM's own web page while you use kvmdeck.** On a GL.iNet KVM the two want the video set up
+  differently, and each switches it when it starts.
 - **How far it is proven:** the tests run the real program, window included, against a stand-in KVM server.
   On a real Comet, sign-in and the window have worked from one Linux desktop (December 2026). Nothing has
   been measured there yet. Expect rough edges.

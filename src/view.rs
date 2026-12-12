@@ -175,7 +175,8 @@ type Publish<'a> = dyn Fn(Result<Frame, String>, &'static str, usize) -> bool + 
 type Show = fn(&Kvm, &Publish, &AtomicBool) -> Live;
 
 /// How long a way of getting the picture may take to show its first one before the next way gets its turn.
-const FIRST_PICTURE: Duration = Duration::from_secs(8);
+/// (Long enough for a KVM to restart its video program after being switched to the standard one.)
+const FIRST_PICTURE: Duration = Duration::from_secs(10);
 
 /// Shows the KVM's H.264 video for as long as it comes.
 fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {

@@ -57,6 +57,10 @@ pub struct Fake {
     pub encoding_h264: Arc<AtomicBool>,
     /// The video route connects and answers, but never sends a frame, whatever is asked.
     pub video_stuck: Arc<AtomicBool>,
+    /// The KVM is running its own video pipeline for its web page, as a Comet does by default. The standard
+    /// video program is then off: the H.264 route is silent and the run of JPEGs is not there, until a
+    /// client asks for the standard one with `set_params?gl_webrtc=false`. It starts out ON.
+    pub own_pipeline: Arc<AtomicBool>,
     /// Whether this KVM has a live picture to give (`/streamer/stream`). When not, clients must ask for stills.
     pub live: Arc<AtomicBool>,
     /// Counts the times the test cut every open connection.
@@ -107,6 +111,8 @@ impl Fake {
         let video2 = video.clone();
         let (encoding_h264, video_stuck) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let (encoding2, stuck2) = (encoding_h264.clone(), video_stuck.clone());
+        let own_pipeline = Arc::new(AtomicBool::new(true));
+        let own2 = own_pipeline.clone();
         let (seen2, good2, stop2, live2, cuts2, letting2) = (seen.clone(), token_good.clone(), stop.clone(), live.clone(), cuts.clone(), letting_in.clone());
         let thread = std::thread::spawn(move || {
             while !stop2.load(Ordering::SeqCst) {
@@ -119,6 +125,7 @@ impl Fake {
                             video: video2.clone(),
                             encoding_h264: encoding2.clone(),
                             video_stuck: stuck2.clone(),
+                            own_pipeline: own2.clone(),
                             live: live2.clone(),
                             cuts: cuts2.clone(),
                             letting_in: letting2.clone(),
@@ -129,7 +136,22 @@ impl Fake {
                 }
             }
         });
-        Fake { port, fingerprint, identity, seen, token_good, video, encoding_h264, video_stuck, live, cuts, letting_in, stop, thread: Some(thread) }
+        Fake {
+            port,
+            fingerprint,
+            identity,
+            seen,
+            token_good,
+            video,
+            encoding_h264,
+            video_stuck,
+            own_pipeline,
+            live,
+            cuts,
+            letting_in,
+            stop,
+            thread: Some(thread),
+        }
     }
 
     /// Cut every open connection, as a network drop would. New ones are welcome straight away.
@@ -183,6 +205,7 @@ pub struct Lines {
     video: Arc<AtomicBool>,
     encoding_h264: Arc<AtomicBool>,
     video_stuck: Arc<AtomicBool>,
+    own_pipeline: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     cuts: Arc<AtomicUsize>,
     letting_in: Arc<AtomicBool>,
@@ -243,7 +266,11 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
             return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
         }
         let asked = first.split(' ').nth(1).and_then(|path| path.split_once('?')).map(|(_, query)| query.to_string()).unwrap_or_default();
-        if asked.split('&').any(|pair| pair == "video_format=0") {
+        // Like the real server: the mode switch first; other settings do nothing while its own pipeline is on.
+        if asked.split('&').any(|pair| pair == "gl_webrtc=false" || pair == "gl_webrtc=0") {
+            lines.own_pipeline.store(false, Ordering::SeqCst);
+        }
+        if asked.split('&').any(|pair| pair == "video_format=0") && !lines.own_pipeline.load(Ordering::SeqCst) {
             lines.encoding_h264.store(true, Ordering::SeqCst);
         }
         seen.lock().unwrap().params_set.push(asked);
@@ -285,7 +312,7 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                 Ok(Message::Close(_)) | Err(_) => break,
                 Ok(_) => {}
             }
-            let sending = lines.encoding_h264.load(Ordering::SeqCst) && !lines.video_stuck.load(Ordering::SeqCst);
+            let sending = !lines.own_pipeline.load(Ordering::SeqCst) && lines.encoding_h264.load(Ordering::SeqCst) && !lines.video_stuck.load(Ordering::SeqCst);
             if let Some(encoder) = encoder.as_mut().filter(|_| sending && last_frame.elapsed() >= Duration::from_millis(33)) {
                 if key_wanted {
                     encoder.force_intra_frame();
@@ -310,6 +337,10 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         }
         if !lines.live.load(Ordering::SeqCst) {
             return answer(&mut s, "404 Not Found", r#"{"ok": false}"#);
+        }
+        if lines.own_pipeline.load(Ordering::SeqCst) {
+            // The standard video program is not running: the web server in front of it has nothing to pass on.
+            return answer(&mut s, "502 Bad Gateway", r#"{"ok": false}"#);
         }
         // The shape uStreamer sends: one picture after another, each with its own few header lines.
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary=boundarydonotcross\r\nConnection: close\r\n\r\n").ok();

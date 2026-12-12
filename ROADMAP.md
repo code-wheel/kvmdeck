@@ -100,18 +100,22 @@ data on that: it counts keys never let go.
    the window has the keyboard. One long-lived session. Every key and button that is down is let go when
    the window loses the keyboard, closes, or is stopped. Keys are sent by position. A key already down
    when the window gets the keyboard is not passed on.
-3. **Live video.** *Built against the stand-in server, which sends real H.264. On a real Comet: the JPEG
-   run did not work (the window fell back to stills), and the first H.264 try connected but showed nothing,
-   before we knew to switch the Comet to H.264 first. Not yet tried there with that switch.*
+3. **Live video.** *Built against the stand-in server, which sends real H.264. On a real Comet, three
+   tries so far ended on stills: neither H.264 nor the JPEG run showed a picture. The reason we then found
+   in its server code is the one below (its own video pipeline was on). Not yet tried there with the fix.*
    Three ways, best first. **H.264** over the KVM's own route for it (`/api/media/ws`): one frame a message,
    decoded here with OpenH264; a small fraction of the bytes of the others. **The run of JPEGs**
    (`/streamer/stream`, as uStreamer sends it): one thread only reads, so pictures never pile up unread, and
    the newest is drawn. **Stills** (`/api/streamer/snapshot`), asked for one after another. A way the KVM
    does not have, or that never shows a picture in three tries, is given up on, and the title and the
    terminal say why. The title also shows pictures a second and megabits a second.
-   A GL.iNet KVM can be left encoding H.265, and then its H.264 route connects but stays silent. Its own web
-   page switches it to H.264 (`set_params?video_format=0`) before using that route, and so do we. A way that
-   connects and shows nothing for 8 seconds is given up on, with what was seen. `--picture jpeg` or
+   Two things about GL.iNet KVMs, both read in their open server code and both done by their own web page
+   before it uses these routes, and so by us (`set_params?gl_webrtc=false&video_format=0`). By default the
+   KVM runs its own video pipeline for its web page, and while that is on the standard video program is
+   not running at all: no H.264 route, no run of JPEGs, only stills. And it can be left encoding H.265,
+   which keeps the H.264 route silent. Switching affects a web page open on the same KVM, so close that
+   page while kvmdeck is in use. A way that connects and shows nothing for 10 seconds is given up on,
+   with what was seen. `--picture jpeg` or
    `--picture stills` holds the window to a plainer way by hand.
 4. **Staying connected.** *Built against the stand-in server.* When the live channel drops, the window stays,
    says so in its title, and opens a new session by itself. What was held before the drop is forgotten
