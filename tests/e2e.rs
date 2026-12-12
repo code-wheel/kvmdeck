@@ -246,3 +246,13 @@ fn keys_joined_with_plus_are_pressed_together() {
     assert!(said.contains("\"Nope\""), "{said}");
     assert_eq!(fake.events().len(), 8, "a wrong name must stop it before anything is sent");
 }
+
+#[test]
+fn a_clipboard_address_that_is_not_a_plain_ssh_address_is_refused() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["view", &fake.host(), "--clipboard", "me@far; touch /tmp/x"], None);
+    assert_eq!(code, 1);
+    assert!(said.contains("does not look like an ssh address"), "{said}");
+    assert!(!dir.join("kvmdeck").join(format!("{}.clipboard", fake.host())).exists(), "a refused address must not be remembered");
+}

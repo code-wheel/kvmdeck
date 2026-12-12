@@ -58,19 +58,22 @@ data on that: it counts keys never let go.
 
 ## Tests
 
-- `cargo test`: 21 unit tests, and 15 end-to-end tests that run the real program against a stand-in KVM
+- `cargo test`: 26 unit tests, and 16 end-to-end tests that run the real program against a stand-in KVM
   server on the same machine over real TLS, HTTP and WebSocket (`tests/e2e.rs`). No device needed.
-- `e2e/view-test.sh`: the window, end to end, on a private hidden screen (Xvfb). Real key presses, mouse
+- `e2e/view-test.sh`: the window, end to end, on private hidden screens (Xvfb). Real key presses, mouse
   moves and clicks go into the real window; the stand-in writes down what reaches it; a screenshot checks
-  the picture. Five tests. They cover: the live picture, and stills when a KVM has no live picture; a plain
-  key, a held key (one press, not many), Shift around a key; the mouse at the middle, the corners and
-  off-centre points, a click, the wheel; keys and buttons let go when another window takes the keyboard;
-  a key already down when the keyboard comes back; closing with a key held; a stop from outside; a sign-in
-  that ran out; and a dropped connection that comes back, with nothing typed before or during the drop
-  turning up after it.
-- **Do the tests catch real faults?** We put 31 deliberate faults into the client one at a time (12 in the
-  command-line part, 19 in the window and its picture and connection code). Each made a test fail. A few
-  slipped through at first; the tests were tightened until they did not.
+  the picture; a second private screen stands in for the far computer's desktop. Seven tests. They cover:
+  the live picture, and stills when a KVM has no live picture; a plain key, a held key (one press, not
+  many), Shift around a key; the mouse at the middle, the corners and off-centre points, a click, the
+  wheel; keys and buttons let go when another window takes the keyboard; a key already down when the
+  keyboard comes back; closing with a key held; a stop from outside; a sign-in that ran out; a dropped
+  connection that comes back, with nothing typed before or during the drop turning up after it; and the
+  shared clipboard both ways, remembered, switched off, and failing without taking the window down.
+- **Do the tests catch real faults?** We put 38 deliberate faults into the client one at a time. Each made
+  a test fail. A few slipped through at first; the tests were tightened until they did not.
+- **Are the tests steady?** One was not: it failed about one run in three when the machine was busy. The
+  cause was in the test (two tests could grab the same network port). After the fix, 50 runs under load
+  passed.
 - `e2e/judge.sh`: on the computer the KVM controls, says what the KVM's keyboard really typed, character
   by character, and which keys were never let go. `e2e/judge-test.sh` tests it with generated keys: 12 cases.
 - `e2e/live.sh HOST`: the live suite with no hands. kvmdeck types through the real KVM and the judge counts.
@@ -98,7 +101,14 @@ data on that: it counts keys never let go.
 4. **Staying connected.** *Built against the stand-in server.* When the live channel drops, the window stays,
    says so in its title, and opens a new session by itself. What was held before the drop is forgotten
    (the server lets go of it when a session ends) and what is typed during it is thrown away.
-5. **Later.** Taking the keys the desktop keeps (Alt+Tab, Super) inside the window, paste text, power
+5. **Shared clipboard.** *Built; tested with two private screens standing in for the two computers.*
+   Copy on one computer, paste on the other, both ways, any text. A KVM has no channel for this, so the
+   window starts a helper (`kvmdeck clip-agent`) on the far computer over ssh and the two ends tell each
+   other when their clipboard's text changes. At the start the near side's text wins, so the two do not
+   swap. Nothing is typed. The helper finds the far desktop by itself (checked on a real GNOME X11 desktop).
+   Not yet run between two real computers. Wayland-only far desktops may not let a helper read the
+   clipboard; not tried.
+6. **Later.** Taking the keys the desktop keeps (Alt+Tab, Super) inside the window, paste text, power
    buttons, two-step sign-in, more than one KVM, a real PiKVM to test against, packaging, and tests that
    run on every push.
 

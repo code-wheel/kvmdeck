@@ -36,6 +36,8 @@ enum Wake {
     Back,
     /// It cannot go on, and why.
     Lost(String),
+    /// News of the shared clipboard: working, or why not.
+    Clipboard(Result<(), String>),
 }
 
 #[derive(Default)]
@@ -300,6 +302,8 @@ struct App {
     dropped: Option<String>,
     /// Why it ended, when that was not the user's choice.
     ended: Option<String>,
+    /// The shared clipboard, when one is set up: working, or why not.
+    clipboard: Option<Result<(), String>>,
 }
 
 const BAR: u32 = 0x0020_2020;
@@ -348,7 +352,12 @@ impl App {
             (None, true) => "keyboard and mouse go to the far computer",
             (None, false) => "click here to use the far computer",
         };
-        window.set_title(&format!("kvmdeck: {}  |  {picture}  |  {keys}", self.host));
+        let clipboard = match &self.clipboard {
+            None => String::new(),
+            Some(Ok(())) => "  |  clipboard shared".to_string(),
+            Some(Err(why)) => format!("  |  clipboard not shared: {why}"),
+        };
+        window.set_title(&format!("kvmdeck: {}  |  {picture}  |  {keys}{clipboard}", self.host));
     }
 
     fn place_picture(&mut self) {
@@ -436,6 +445,10 @@ impl ApplicationHandler<Wake> for App {
             }
             Wake::Back => {
                 self.dropped = None;
+                self.retitle();
+            }
+            Wake::Clipboard(news) => {
+                self.clipboard = Some(news);
                 self.retitle();
             }
             Wake::Picture => {
@@ -561,7 +574,9 @@ impl ApplicationHandler<Wake> for App {
 }
 
 /// Open the window on a KVM and stay until it is closed.
-pub fn run(host: &str) -> Result<(), String> {
+///
+/// `clipboard`: the command that starts the clipboard helper on the far computer, when sharing is set up.
+pub fn run(host: &str, clipboard: Option<String>) -> Result<(), String> {
     let kvm = Kvm::open(host)?;
     if !kvm.knows_certificate() {
         return Err(format!("{host} is not known yet. Run: kvmdeck login {host}"));
@@ -597,7 +612,20 @@ pub fn run(host: &str) -> Result<(), String> {
         live: false,
         dropped: None,
         ended: None,
+        clipboard: None,
     };
+    // The shared clipboard is an extra: if it cannot start, the window works all the same and says why.
+    let wake = event_loop.create_proxy();
+    let tell = move |news: Result<(), String>| {
+        wake.send_event(Wake::Clipboard(news)).ok();
+    };
+    let _sharing = clipboard.and_then(|command| match crate::share::start(&command, tell.clone()) {
+        Ok(sharing) => Some(sharing),
+        Err(why) => {
+            tell(Err(why));
+            None
+        }
+    });
     let ran = event_loop.run_app(&mut app);
     // However the window ended, nothing may stay down on the far computer: let go, then let the channel close.
     app.let_go();

@@ -3,6 +3,7 @@
 mod conn;
 mod input;
 mod keys;
+mod share;
 mod view;
 
 use std::io::Read;
@@ -15,6 +16,10 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
   kvmdeck cert HOST             show the certificate the KVM presents, and whether it is the remembered one
   kvmdeck check HOST            is the sign-in still good
   kvmdeck view HOST             open a window on the far computer: its picture, your keyboard and mouse
+      --clipboard YOU@FAR       share the clipboard with the far computer, like a virtual machine does: copy on
+                                one, paste on the other. FAR is the far computer itself (not the KVM), reached by
+                                ssh with no password, with kvmdeck installed there too. Remembered for next time.
+      --no-clipboard            stop sharing the clipboard, and forget the setting
   kvmdeck type HOST TEXT        type TEXT on the far computer, key by key (TEXT of - reads it from standard input)
   kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2 ...); join names with +
                                 to press them together (ControlLeft+AltLeft+Delete, AltLeft+Tab, MetaLeft)
@@ -61,6 +66,14 @@ fn take_ms(args: &mut Vec<String>, name: &str, default: u64) -> Result<Duration,
     Ok(Duration::from_millis(value))
 }
 
+/// Take `--name VALUE` out of the arguments.
+fn take_value(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
+    let Some(at) = args.iter().position(|a| a == name) else { return Ok(None) };
+    let value = args.get(at + 1).filter(|v| !v.starts_with("--")).cloned().ok_or(format!("{name} needs a value after it"))?;
+    args.drain(at..=at + 1);
+    Ok(Some(value))
+}
+
 /// Take a plain `--name` switch out of the arguments.
 fn take_switch(args: &mut Vec<String>, name: &str) -> bool {
     let before = args.len();
@@ -72,6 +85,9 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     let hold = take_ms(&mut args, "--hold", 40)?;
     let gap = take_ms(&mut args, "--gap", 20)?;
     let password_stdin = take_switch(&mut args, "--password-stdin");
+    let clipboard = take_value(&mut args, "--clipboard")?;
+    let clipboard_command = take_value(&mut args, "--clipboard-command")?;
+    let no_clipboard = take_switch(&mut args, "--no-clipboard");
     let show_password = take_switch(&mut args, "--show-password");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     // The text to type may itself start with "--", so only the words before it are checked for stray options.
@@ -109,7 +125,20 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             send(host, &keys::steps_for(text)?, hold, gap)
         }
         ["type", host, text] => send(host, &keys::steps_for(text)?, hold, gap),
-        ["view", host] => view::run(host),
+        ["view", host] => {
+            // How to start the clipboard helper: given now (and remembered), or remembered from before.
+            let kvm = conn::Kvm::open(host)?;
+            if no_clipboard {
+                kvm.set_clipboard(None)?;
+            } else if let Some(target) = &clipboard {
+                kvm.set_clipboard(Some(&share::over_ssh(target)?))?;
+            } else if let Some(command) = &clipboard_command {
+                kvm.set_clipboard(Some(command))?;
+            }
+            view::run(host, kvm.clipboard())
+        }
+        // The helper the window starts on the far computer for the shared clipboard. Not run by hand.
+        ["clip-agent"] => share::agent(),
         ["release", host] => send(host, &keys::release_all(), hold, Duration::from_millis(2)),
         ["key", host, names @ ..] if !names.is_empty() => {
             let mut steps = Vec::new();

@@ -144,6 +144,22 @@ impl Kvm {
         file.write_all(text.as_bytes()).map_err(|e| e.to_string())
     }
 
+    /// How to start the clipboard helper on the computer behind this KVM, if that has been set up.
+    pub fn clipboard(&self) -> Option<String> {
+        fs::read_to_string(self.dir.join(format!("{}.clipboard", self.host))).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+    }
+
+    /// Remember (or, with None, forget) how to start the clipboard helper for this KVM.
+    pub fn set_clipboard(&self, command: Option<&str>) -> Result<(), String> {
+        match command {
+            Some(command) => self.keep(&format!("{}.clipboard", self.host), command),
+            None => {
+                fs::remove_file(self.dir.join(format!("{}.clipboard", self.host))).ok();
+                Ok(())
+            }
+        }
+    }
+
     fn token(&self) -> Result<String, String> {
         let text = fs::read_to_string(self.dir.join(format!("{}.token", self.host)))
             .map_err(|_| format!("not signed in to {0}. Run: kvmdeck login {0}", self.host))?;

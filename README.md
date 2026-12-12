@@ -33,6 +33,7 @@ Or build it yourself: see Build below.
 ```
 kvmdeck login HOST          # asks for the KVM's password, once
 kvmdeck view HOST           # a window on the far computer: its picture, your keyboard and mouse
+kvmdeck view HOST --clipboard you@far-computer   # the same, with a shared clipboard (see below)
 kvmdeck type HOST "hello"   # types on the far computer
 kvmdeck key HOST Enter      # taps keys by name
 kvmdeck key HOST ControlLeft+AltLeft+Delete   # presses keys together
@@ -56,6 +57,28 @@ kvmdeck --help
   your desktop takes for itself (Alt+Tab, the Super key) do not reach it: send those from a terminal with
   `kvmdeck key HOST AltLeft+Tab` or `kvmdeck key HOST MetaLeft`.
 - **US layout.** A character it cannot type stops the whole text, so nothing goes missing quietly.
+
+## Shared clipboard
+
+Copy on one computer, paste on the other, as with a virtual machine:
+
+```
+kvmdeck view HOST --clipboard you@far-computer
+```
+
+`far-computer` is the computer the KVM controls, not the KVM. A KVM carries only picture, keys and mouse, so
+the clipboard needs a small helper on the far computer, the way a virtual machine needs its guest tools.
+kvmdeck starts that helper itself over ssh. For that:
+
+- kvmdeck is installed on the far computer too,
+- you can `ssh you@far-computer` from here with no password (ssh keys),
+- a desktop session is running there.
+
+The setting is remembered, so next time plain `kvmdeck view HOST` shares again. `--no-clipboard` switches it
+off. The title bar says `clipboard shared`, or why it is not.
+
+It carries text only, any text. While the window is open, text you copy on either computer goes to the
+other one, passwords included. It travels inside ssh.
 
 ## Build
 

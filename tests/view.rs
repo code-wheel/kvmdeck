@@ -75,12 +75,17 @@ struct Window {
 
 impl Window {
     fn open(fake: &Fake, settings: &std::path::Path) -> Window {
+        Window::open_with(fake, settings, &[])
+    }
+
+    fn open_with(fake: &Fake, settings: &std::path::Path, more: &[&str]) -> Window {
         assert!(
             std::env::var("KVMDECK_PRIVATE_SCREEN").is_ok(),
             "this test makes real key presses and mouse clicks: run it with `bash e2e/view-test.sh`, which gives it a private screen"
         );
         let child = Command::new(env!("CARGO_BIN_EXE_kvmdeck"))
             .args(["view", &fake.host()])
+            .args(more)
             .env("XDG_CONFIG_HOME", settings)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -382,4 +387,127 @@ fn a_dropped_connection_comes_back_by_itself_and_nothing_stale_is_sent() {
     wait_for("KeyB on the new session", 5, || keys(&fake).len() == 5);
     assert_eq!(keys(&fake)[3..], [key("KeyB", true), key("KeyB", false)]);
     assert_picture(&window);
+}
+
+/// A second private screen stands in for the far computer's desktop. Its clipboard is a different one.
+struct FarDesktop {
+    display: String,
+    key: String,
+}
+
+impl FarDesktop {
+    fn find() -> FarDesktop {
+        let need = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: run this with `bash e2e/view-test.sh`"));
+        FarDesktop { display: need("KVMDECK_FAR_DISPLAY"), key: need("KVMDECK_FAR_XAUTHORITY") }
+    }
+
+    /// The command that starts the clipboard helper "over there".
+    fn helper(&self) -> String {
+        format!("env DISPLAY={} XAUTHORITY={} {} clip-agent", self.display, self.key, env!("CARGO_BIN_EXE_kvmdeck"))
+    }
+
+    fn xclip(&self) -> Command {
+        let mut xclip = Command::new("xclip");
+        xclip.args(["-selection", "clipboard"]).env("DISPLAY", &self.display).env("XAUTHORITY", &self.key);
+        xclip
+    }
+}
+
+/// Copy text on a desktop (the far one, or with None this one), as a person would with Ctrl+C.
+fn copy(far: Option<&FarDesktop>, text: &str) {
+    let mut xclip = match far {
+        Some(far) => far.xclip(),
+        None => {
+            let mut xclip = Command::new("xclip");
+            xclip.args(["-selection", "clipboard"]);
+            xclip
+        }
+    };
+    let mut child = xclip.arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("xclip is needed for this test");
+    std::io::Write::write_all(child.stdin.as_mut().unwrap(), text.as_bytes()).unwrap();
+    drop(child.stdin.take());
+    child.wait().unwrap(); // xclip leaves a copy of itself behind to hold the text
+}
+
+/// What a paste on a desktop would give right now.
+fn clipboard(far: Option<&FarDesktop>) -> String {
+    let mut xclip = match far {
+        Some(far) => far.xclip(),
+        None => {
+            let mut xclip = Command::new("xclip");
+            xclip.args(["-selection", "clipboard"]);
+            xclip
+        }
+    };
+    String::from_utf8_lossy(&xclip.arg("-o").output().unwrap().stdout).to_string()
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn the_clipboard_is_shared_both_ways_like_a_virtual_machines() {
+    let (fake, dir, far) = (Fake::start(Mode::Normal), settings(), FarDesktop::find());
+    sign_in(&fake, &dir);
+    copy(None, "copied here before the window opened");
+    copy(Some(&far), "something old on the far computer");
+
+    let mut window = Window::open_with(&fake, &dir, &["--clipboard-command", &far.helper()]);
+    wait_for("the title to say the clipboard is shared", 10, || window.title().contains("clipboard shared"));
+
+    // What was copied here before can be pasted there. The far computer's old text does not come back.
+    wait_for("this computer's text on the far clipboard", 10, || clipboard(Some(&far)) == "copied here before the window opened");
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(clipboard(None), "copied here before the window opened");
+
+    // Copy there, paste here. Any text goes, not only what a US keyboard can type.
+    let fancy = "from the far computer: na\u{ef}ve \u{2713} \u{65e5}\u{672c}\n\tsecond line";
+    copy(Some(&far), fancy);
+    wait_for("the far computer's text on this clipboard", 10, || clipboard(None) == fancy);
+
+    // Copy here, paste there.
+    copy(None, "and back again");
+    wait_for("this computer's new text on the far clipboard", 10, || clipboard(Some(&far)) == "and back again");
+
+    // Nothing of this is typed: no key reaches the far computer.
+    assert!(keys(&fake).is_empty(), "sharing the clipboard must not press keys: {:?}", keys(&fake));
+
+    // Closing the window ends the helper too.
+    python(ASK_TO_CLOSE, &[&window.id]);
+    wait_for("the program to end", 10, || window.ended().is_some());
+    assert_eq!(window.ended(), Some(0));
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        // Only a process that IS the helper counts: its whole command line is "…/kvmdeck clip-agent".
+        let left = Command::new("pgrep").args(["-af", r"^\S*kvmdeck clip-agent$"]).output().unwrap();
+        if !left.status.success() {
+            break;
+        }
+        assert!(Instant::now() < until, "the helper is still running after the window closed:\n{}", String::from_utf8_lossy(&left.stdout));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // The setting is remembered: the next window shares again with nothing asked.
+    let again = Window::open(&fake, &dir);
+    wait_for("the next window to share the clipboard by itself", 10, || again.title().contains("clipboard shared"));
+    copy(None, "second window");
+    wait_for("sharing in the second window", 10, || clipboard(Some(&far)) == "second window");
+    drop(again);
+
+    // And it can be switched off again.
+    let off = Window::open_with(&fake, &dir, &["--no-clipboard"]);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(!off.title().contains("clipboard"), "after --no-clipboard the title should not speak of it: {}", off.title());
+    copy(None, "not shared any more");
+    std::thread::sleep(Duration::from_millis(800));
+    assert_ne!(clipboard(Some(&far)), "not shared any more");
+}
+
+#[test]
+#[ignore = "makes real key presses: run it with e2e/view-test.sh"]
+fn a_clipboard_helper_that_cannot_start_does_not_stop_the_window() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let window = Window::open_with(&fake, &dir, &["--clipboard-command", "echo 'no such computer' >&2; exit 3"]);
+    wait_for("the title to say why the clipboard is not shared", 10, || window.title().contains("clipboard not shared: no such computer"));
+    window.input(&["key", "a"]);
+    wait_for("KeyA down and up", 5, || keys(&fake) == vec![key("KeyA", true), key("KeyA", false)]);
 }
