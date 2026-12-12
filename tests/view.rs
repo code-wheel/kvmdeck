@@ -195,6 +195,11 @@ fn the_window_shows_the_picture_and_carries_keys_and_mouse_and_lets_go_when_it_l
     {
         let seen = fake.seen.lock().unwrap();
         assert!(seen.video_frames_sent > 0);
+        assert!(
+            seen.params_set.iter().any(|asked| asked == "video_format=0"),
+            "the KVM must be switched to H.264 before its H.264 route is used: {:?}",
+            seen.params_set
+        );
         assert_eq!((seen.live_pictures_sent, seen.pictures_served), (0, 0), "with H.264 video, neither the JPEG run nor stills should be asked for");
     }
     assert_picture(&window);
@@ -542,4 +547,40 @@ fn a_kvm_with_no_video_route_shows_its_run_of_jpegs() {
     let seen = fake.seen.lock().unwrap();
     assert!(seen.live_pictures_sent > 0);
     assert_eq!((seen.video_frames_sent, seen.pictures_served), (0, 0));
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn a_video_route_that_connects_and_stays_silent_is_given_up_on_and_the_window_says_why() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    fake.video_stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+    sign_in(&fake, &dir);
+    let opened = Instant::now();
+    let window = Window::open(&fake, &dir); // returns once the title counts pictures a second
+    assert!(opened.elapsed() < Duration::from_secs(14), "a silent video route held the window up for {:?}", opened.elapsed());
+    wait_for("the title to say the picture is the JPEG run", 5, || window.title().contains(", live JPEG, "));
+    assert!(
+        window.title().contains("(no H.264: the KVM's H.264 route sent 0 frames in 8 seconds and none became a picture)"),
+        "the title should say what was seen on the silent route: {}",
+        window.title()
+    );
+    assert_picture(&window);
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn the_picture_can_be_held_to_a_plainer_way_by_hand() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let window = Window::open_with(&fake, &dir, &["--picture", "stills"]);
+    assert!(window.title().contains(", stills, "), "{}", window.title());
+    assert_picture(&window);
+    {
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!((seen.video_frames_sent, seen.live_pictures_sent), (0, 0), "asked for stills: nothing better should be tried");
+    }
+    drop(window);
+    let window = Window::open_with(&fake, &dir, &["--picture", "jpeg"]);
+    wait_for("the JPEG run when asked for", 10, || window.title().contains(", live JPEG, "));
+    assert_eq!(fake.seen.lock().unwrap().video_frames_sent, 0);
 }

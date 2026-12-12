@@ -174,6 +174,9 @@ type Publish<'a> = dyn Fn(Result<Frame, String>, &'static str, usize) -> bool + 
 /// One way of getting the picture: runs for as long as that way works.
 type Show = fn(&Kvm, &Publish, &AtomicBool) -> Live;
 
+/// How long a way of getting the picture may take to show its first one before the next way gets its turn.
+const FIRST_PICTURE: Duration = Duration::from_secs(8);
+
 /// Shows the KVM's H.264 video for as long as it comes.
 fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
     let mut video = match kvm.video() {
@@ -186,19 +189,34 @@ fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
         Err(e) => return Live::Broke { showed_pictures: false, none_here: true, why: format!("the KVM's video cannot be read here: {e}") },
     };
     let (mut showed_pictures, mut bad_in_a_row, mut bytes) = (false, 0, 0);
+    // What came before the first picture, in case none ever does: that is what tells us why.
+    let (opened, mut frames, mut first, mut trouble) = (Instant::now(), 0, String::new(), String::new());
     while !stop.load(Ordering::SeqCst) {
+        if !showed_pictures && opened.elapsed() > FIRST_PICTURE {
+            // A route that connects and then shows nothing must not keep the window waiting: say what was
+            // seen, and let the next way have its turn.
+            let seen = if frames == 0 { String::new() } else { format!(" (they start {first}{trouble})") };
+            let why = format!("the KVM's H.264 route sent {frames} frames in {} seconds and none became a picture{seen}", FIRST_PICTURE.as_secs());
+            return Live::Broke { showed_pictures: false, none_here: true, why };
+        }
         let frame = match video.next_frame() {
-            Ok((_, frame)) => frame,
+            Ok(Some((_, frame))) => frame,
+            Ok(None) => continue, // a quiet second
             Err(why) => return Live::Broke { showed_pictures, none_here: false, why },
         };
         bytes += frame.len();
+        frames += 1;
+        if first.is_empty() {
+            first = frame.iter().take(8).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+        }
         let picture = match decoder.decode(&frame) {
             Ok(Some(picture)) => picture,
             Ok(None) => continue, // not a whole picture yet
             Err(e) => {
                 // A frame that cannot be read spoils the ones that build on it: start again from a key frame.
+                trouble = format!("; the decoder says: {e}");
                 bad_in_a_row += 1;
-                if bad_in_a_row > 30 {
+                if showed_pictures && bad_in_a_row > 30 {
                     return Live::Broke { showed_pictures, none_here: false, why: format!("the KVM's video cannot be read: {e}") };
                 }
                 video.ask_for_key_frame();
@@ -236,7 +254,7 @@ fn show_live(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
             return;
         }
     });
-    let mut showed_pictures = false;
+    let (mut showed_pictures, opened) = (false, Instant::now());
     loop {
         let next = {
             let mut picture = newest.picture.lock().unwrap();
@@ -246,6 +264,10 @@ fn show_live(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
                 }
                 if stop.load(Ordering::SeqCst) {
                     break None;
+                }
+                if !showed_pictures && opened.elapsed() > FIRST_PICTURE {
+                    // It connected and then sent nothing: do not keep the window waiting on it.
+                    break Some(Err(format!("the KVM's run of JPEGs sent nothing in {} seconds", FIRST_PICTURE.as_secs())));
                 }
                 picture = newest.news.wait_timeout(picture, Duration::from_millis(200)).unwrap().0;
             }
@@ -271,7 +293,8 @@ fn show_live(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
             }
             Err(why) => {
                 newest.unwanted.store(true, Ordering::SeqCst);
-                return Live::Broke { showed_pictures, none_here: false, why };
+                // A run that never showed a picture is not worth asking for again.
+                return Live::Broke { showed_pictures, none_here: !showed_pictures && why.starts_with("the KVM's run of JPEGs sent nothing"), why };
             }
         }
     }
@@ -279,7 +302,9 @@ fn show_live(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
 
 /// Keeps the window's picture fresh. First choice is the KVM's live picture. A KVM that has none, or whose
 /// live picture never starts, is asked for one still after another instead.
-fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<Wake>, stop: Arc<AtomicBool>) {
+///
+/// `skip_ways`: how many of the better ways to leave untried (the user asked for a plainer one).
+fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<Wake>, stop: Arc<AtomicBool>, skip_ways: usize) {
     // Hand a picture (or the reason there is none) to the window, with how it came and how many bytes it
     // took to get. False when the window is gone.
     let publish = |result: Result<Frame, String>, source: &'static str, bytes: usize| -> bool {
@@ -300,7 +325,7 @@ fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProx
     // Best first: H.264 video is a small fraction of the bytes of the others. Then the run of JPEGs.
     // A way that the KVM does not have, or that never shows a picture in three tries, is given up on.
     let ways: [(&'static str, Show); 2] = [("live H.264", show_video), ("live JPEG", show_live)];
-    for (name, show) in ways {
+    for (name, show) in ways.into_iter().skip(skip_ways) {
         let mut tries_with_no_picture = 0;
         while tries_with_no_picture < 3 {
             if stop.load(Ordering::SeqCst) {
@@ -667,7 +692,8 @@ impl ApplicationHandler<Wake> for App {
 /// Open the window on a KVM and stay until it is closed.
 ///
 /// `clipboard`: the command that starts the clipboard helper on the far computer, when sharing is set up.
-pub fn run(host: &str, clipboard: Option<String>) -> Result<(), String> {
+/// `skip_ways`: how many of the better ways of getting the picture to leave untried (0: none).
+pub fn run(host: &str, clipboard: Option<String>, skip_ways: usize) -> Result<(), String> {
     let kvm = Kvm::open(host)?;
     if !kvm.knows_certificate() {
         return Err(format!("{host} is not known yet. Run: kvmdeck login {host}"));
@@ -682,7 +708,7 @@ pub fn run(host: &str, clipboard: Option<String>) -> Result<(), String> {
     let (done, channel_done) = mpsc::channel();
     std::thread::spawn(move || keep_channel(for_channel, socket, waiting, wake, done));
     let (wake, for_pictures, stop_pictures) = (event_loop.create_proxy(), shared.clone(), stop.clone());
-    std::thread::spawn(move || fetch_pictures(kvm, for_pictures, wake, stop_pictures));
+    std::thread::spawn(move || fetch_pictures(kvm, for_pictures, wake, stop_pictures, skip_ways));
 
     let mut app = App {
         host: host.to_string(),

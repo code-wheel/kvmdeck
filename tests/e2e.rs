@@ -256,3 +256,12 @@ fn a_clipboard_address_that_is_not_a_plain_ssh_address_is_refused() {
     assert!(said.contains("does not look like an ssh address"), "{said}");
     assert!(!dir.join("kvmdeck").join(format!("{}.clipboard", fake.host())).exists(), "a refused address must not be remembered");
 }
+
+#[test]
+fn a_picture_way_that_does_not_exist_is_refused() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["view", &fake.host(), "--picture", "hologram"], None);
+    assert_eq!(code, 1);
+    assert!(said.contains("--picture takes h264, jpeg or stills"), "{said}");
+}

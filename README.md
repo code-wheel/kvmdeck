@@ -35,6 +35,7 @@ Or build it yourself: see Build below.
 kvmdeck login HOST          # asks for the KVM's password, once
 kvmdeck view HOST           # a window on the far computer: its picture, your keyboard and mouse
 kvmdeck view HOST --clipboard you@far-computer   # the same, with a shared clipboard (see below)
+kvmdeck view HOST --picture stills   # hold the picture to a plainer way (h264, jpeg or stills) if a better one misbehaves
 kvmdeck type HOST "hello"   # types on the far computer
 kvmdeck key HOST Enter      # taps keys by name
 kvmdeck key HOST ControlLeft+AltLeft+Delete   # presses keys together

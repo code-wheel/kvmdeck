@@ -293,6 +293,11 @@ impl Kvm {
     /// The KVM's H.264 video, over its own route for it (`/api/media/ws`). It first says what it can send;
     /// we ask it to start, and then frames come one message each.
     pub fn video(&self) -> Result<Video, String> {
+        // A GL.iNet KVM can be set to encode H.265, and then its H.264 route stays silent. Its own web page
+        // switches it to H.264 (format 0) before using this route, so we do too. A KVM without this setting
+        // just says no, which is fine.
+        let url = format!("https://{}/api/streamer/set_params?video_format=0", self.host);
+        self.agent().post(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call().ok();
         let mut socket = self.socket("/api/media/ws")?;
         loop {
             match socket.read().map_err(|e| format!("the KVM's video route closed before it was ready: {e}"))? {
@@ -312,16 +317,16 @@ impl Kvm {
         let start = serde_json::json!({ "event_type": "start", "event": { "type": "video", "format": "h264" } }).to_string();
         socket.send(Message::Text(start)).map_err(|e| format!("cannot ask the KVM to start its video: {e}"))?;
         // Short waits from here on, so a video that has gone quiet is noticed and checked on.
-        socket.get_mut().sock.set_read_timeout(Some(Duration::from_secs(3))).ok();
-        Ok(Video { socket, quiet: 0 })
+        socket.get_mut().sock.set_read_timeout(Some(Duration::from_secs(1))).ok();
+        Ok(Video { socket, unanswered: 0 })
     }
 }
 
 /// H.264 video from the KVM: one frame a message.
 pub struct Video {
     socket: Channel,
-    /// How many waits in a row ended with nothing at all from the KVM.
-    quiet: u32,
+    /// How many "are you there" in a row the KVM has left unanswered.
+    unanswered: u32,
 }
 
 /// What one message on the video route holds: a frame (is it a key frame, and its bytes), or something else.
@@ -333,24 +338,27 @@ fn video_frame(message: &[u8]) -> Option<(bool, &[u8])> {
 }
 
 impl Video {
-    /// The next frame: whether it is a key frame (one that needs no earlier frame), and its bytes. Waits for it.
-    pub fn next_frame(&mut self) -> Result<(bool, Vec<u8>), String> {
+    /// The next frame: whether it is a key frame (one that needs no earlier frame), and its bytes.
+    /// None when a second has passed with no frame. That is normal: a screen that does not change may send
+    /// nothing. Each such second we ask the KVM whether it is still there, and it is an error only when it
+    /// stops answering.
+    pub fn next_frame(&mut self) -> Result<Option<(bool, Vec<u8>)>, String> {
         loop {
             match self.socket.read() {
                 Ok(Message::Binary(message)) => {
-                    self.quiet = 0; // a frame, or the answer to our "are you there"
+                    self.unanswered = 0; // a frame, or the answer to our "are you there"
                     if let Some((key, frame)) = video_frame(&message) {
-                        return Ok((key, frame.to_vec()));
+                        return Ok(Some((key, frame.to_vec())));
                     }
                 }
                 Ok(Message::Close(_)) => return Err("the KVM closed its video route".into()),
                 Ok(_) => {}
                 Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                    // Nothing for a while. A still screen may send nothing, so ask whether the KVM is there.
-                    self.quiet += 1;
-                    if self.quiet > 3 || self.socket.send(Message::Binary(vec![0])).is_err() {
-                        return Err("the KVM's video went quiet".into());
+                    self.unanswered += 1;
+                    if self.unanswered > 5 || self.socket.send(Message::Binary(vec![0])).is_err() {
+                        return Err("the KVM's video route stopped answering".into());
                     }
+                    return Ok(None);
                 }
                 Err(e) => return Err(format!("the KVM's video stopped: {e}")),
             }

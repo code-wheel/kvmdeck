@@ -20,6 +20,8 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
                                 one, paste on the other. FAR is the far computer itself (not the KVM), reached by
                                 ssh with no password, with kvmdeck installed there too. Remembered for next time.
       --no-clipboard            stop sharing the clipboard, and forget the setting
+      --picture WAY             get the picture this way and no better: h264 (the default: best first), jpeg,
+                                or stills. For when a better way misbehaves on your KVM.
   kvmdeck type HOST TEXT        type TEXT on the far computer, key by key (TEXT of - reads it from standard input)
   kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2 ...); join names with +
                                 to press them together (ControlLeft+AltLeft+Delete, AltLeft+Tab, MetaLeft)
@@ -88,6 +90,12 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     let clipboard = take_value(&mut args, "--clipboard")?;
     let clipboard_command = take_value(&mut args, "--clipboard-command")?;
     let no_clipboard = take_switch(&mut args, "--no-clipboard");
+    let skip_ways = match take_value(&mut args, "--picture")?.as_deref() {
+        None | Some("h264") => 0,
+        Some("jpeg") => 1,
+        Some("stills") => 2,
+        Some(other) => return Err(format!("--picture takes h264, jpeg or stills, not {other:?}")),
+    };
     let show_password = take_switch(&mut args, "--show-password");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     // The text to type may itself start with "--", so only the words before it are checked for stray options.
@@ -135,7 +143,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             } else if let Some(command) = &clipboard_command {
                 kvm.set_clipboard(Some(command))?;
             }
-            view::run(host, kvm.clipboard())
+            view::run(host, kvm.clipboard(), skip_ways)
         }
         // The helper the window starts on the far computer for the shared clipboard. Not run by hand.
         ["clip-agent"] => share::agent(),

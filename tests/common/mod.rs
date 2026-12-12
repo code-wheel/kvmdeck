@@ -38,6 +38,8 @@ pub struct Seen {
     pub live_pictures_sent: usize,
     pub video_frames_sent: usize,
     pub key_frames_asked: usize,
+    /// Every `set_params` request: what it asked for.
+    pub params_set: Vec<String>,
     pub sessions_opened: usize,
 }
 
@@ -50,6 +52,11 @@ pub struct Fake {
     pub token_good: Arc<AtomicBool>,
     /// Whether this KVM has H.264 video to give (`/api/media/ws`). When not, clients fall back to the JPEG run.
     pub video: Arc<AtomicBool>,
+    /// The KVM's encoder is set to H.264. It starts out NOT (as a Comet left in H.265): the video route then
+    /// connects but stays silent until a client asks for H.264 with `set_params?video_format=0`.
+    pub encoding_h264: Arc<AtomicBool>,
+    /// The video route connects and answers, but never sends a frame, whatever is asked.
+    pub video_stuck: Arc<AtomicBool>,
     /// Whether this KVM has a live picture to give (`/streamer/stream`). When not, clients must ask for stills.
     pub live: Arc<AtomicBool>,
     /// Counts the times the test cut every open connection.
@@ -98,6 +105,8 @@ impl Fake {
         let (live, cuts, letting_in) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
         let video = Arc::new(AtomicBool::new(true));
         let video2 = video.clone();
+        let (encoding_h264, video_stuck) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (encoding2, stuck2) = (encoding_h264.clone(), video_stuck.clone());
         let (seen2, good2, stop2, live2, cuts2, letting2) = (seen.clone(), token_good.clone(), stop.clone(), live.clone(), cuts.clone(), letting_in.clone());
         let thread = std::thread::spawn(move || {
             while !stop2.load(Ordering::SeqCst) {
@@ -106,14 +115,21 @@ impl Fake {
                         stream.set_nonblocking(false).unwrap();
                         seen2.lock().unwrap().connections += 1;
                         let (tls, seen, good) = (identity2.lock().unwrap().clone(), seen2.clone(), good2.clone());
-                        let lines = Lines { video: video2.clone(), live: live2.clone(), cuts: cuts2.clone(), letting_in: letting2.clone() };
+                        let lines = Lines {
+                            video: video2.clone(),
+                            encoding_h264: encoding2.clone(),
+                            video_stuck: stuck2.clone(),
+                            live: live2.clone(),
+                            cuts: cuts2.clone(),
+                            letting_in: letting2.clone(),
+                        };
                         std::thread::spawn(move || serve(stream, tls, seen, good, mode, lines));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
         });
-        Fake { port, fingerprint, identity, seen, token_good, video, live, cuts, letting_in, stop, thread: Some(thread) }
+        Fake { port, fingerprint, identity, seen, token_good, video, encoding_h264, video_stuck, live, cuts, letting_in, stop, thread: Some(thread) }
     }
 
     /// Cut every open connection, as a network drop would. New ones are welcome straight away.
@@ -165,6 +181,8 @@ pub fn answer(stream: &mut impl Write, status: &str, body: &str) {
 /// The switches a test can flip while connections are open.
 pub struct Lines {
     video: Arc<AtomicBool>,
+    encoding_h264: Arc<AtomicBool>,
+    video_stuck: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     cuts: Arc<AtomicUsize>,
     letting_in: Arc<AtomicBool>,
@@ -220,6 +238,16 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", jpeg.len()).ok();
         s.write_all(&jpeg).ok();
         s.flush().ok();
+    } else if first.starts_with("POST /api/streamer/set_params") {
+        if !signed_in {
+            return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
+        }
+        let asked = first.split(' ').nth(1).and_then(|path| path.split_once('?')).map(|(_, query)| query.to_string()).unwrap_or_default();
+        if asked.split('&').any(|pair| pair == "video_format=0") {
+            lines.encoding_h264.store(true, Ordering::SeqCst);
+        }
+        seen.lock().unwrap().params_set.push(asked);
+        answer(&mut s, "200 OK", r#"{"ok": true, "result": {}}"#);
     } else if first.starts_with("GET /api/media/ws") {
         if !signed_in {
             return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
@@ -257,7 +285,8 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                 Ok(Message::Close(_)) | Err(_) => break,
                 Ok(_) => {}
             }
-            if let Some(encoder) = encoder.as_mut().filter(|_| last_frame.elapsed() >= Duration::from_millis(33)) {
+            let sending = lines.encoding_h264.load(Ordering::SeqCst) && !lines.video_stuck.load(Ordering::SeqCst);
+            if let Some(encoder) = encoder.as_mut().filter(|_| sending && last_frame.elapsed() >= Duration::from_millis(33)) {
                 if key_wanted {
                     encoder.force_intra_frame();
                 }
