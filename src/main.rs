@@ -1,0 +1,156 @@
+//! kvmdeck: a native client for PiKVM-style remote KVMs. This first piece signs in and sends keys.
+
+mod conn;
+mod keys;
+
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with no browser
+
+  kvmdeck login HOST [USER]     sign in (asks for the password; keeps a session token, never the password)
+  kvmdeck cert HOST             show the certificate the KVM presents, and whether it is the remembered one
+  kvmdeck check HOST            is the sign-in still good
+  kvmdeck type HOST TEXT        type TEXT on the far computer, key by key (TEXT of - reads it from standard input)
+  kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2, ControlLeft ...)
+  kvmdeck release HOST          let go of every key on the far computer (for a key that is stuck down)
+
+  --hold MS           how long each key stays down (default 40)
+  --gap MS            the pause after each key comes up (default 20)
+  --password-stdin    with login: read the password from standard input, for scripts
+  --version           print the version
+
+Stopping it part-way (Ctrl+C) lets go of every key it was holding before it exits.";
+
+/// Set by Ctrl+C or a request to end: finish cleanly, leaving no key down.
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("kvmdeck {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
+        println!("{USAGE}");
+        return;
+    }
+    ctrlc::set_handler(|| STOP.store(true, Ordering::SeqCst)).ok();
+    match run(args) {
+        Ok(()) if STOP.load(Ordering::SeqCst) => std::process::exit(130),
+        Ok(()) => {}
+        Err(message) => {
+            eprintln!("kvmdeck: {message}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Take `--name VALUE` out of the arguments, as milliseconds.
+fn take_ms(args: &mut Vec<String>, name: &str, default: u64) -> Result<Duration, String> {
+    let Some(at) = args.iter().position(|a| a == name) else { return Ok(Duration::from_millis(default)) };
+    let value = args.get(at + 1).and_then(|v| v.parse::<u64>().ok()).ok_or(format!("{name} needs a number of milliseconds"))?;
+    args.drain(at..=at + 1);
+    Ok(Duration::from_millis(value))
+}
+
+/// Take a plain `--name` switch out of the arguments.
+fn take_switch(args: &mut Vec<String>, name: &str) -> bool {
+    let before = args.len();
+    args.retain(|a| a != name);
+    args.len() != before
+}
+
+fn run(mut args: Vec<String>) -> Result<(), String> {
+    let hold = take_ms(&mut args, "--hold", 40)?;
+    let gap = take_ms(&mut args, "--gap", 20)?;
+    let password_stdin = take_switch(&mut args, "--password-stdin");
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    // The text to type may itself start with "--", so only the words before it are checked for stray options.
+    let checked = if words.first() == Some(&"type") { &words[..words.len().min(2)] } else { &words[..] };
+    if let Some(unknown) = checked.iter().find(|a| a.starts_with("--")) {
+        return Err(format!("{unknown} is not an option kvmdeck knows. See: kvmdeck --help"));
+    }
+    match words.as_slice() {
+        ["login", host] => login(host, "admin", password_stdin),
+        ["login", host, user] => login(host, user, password_stdin),
+        ["cert", host] => {
+            let kvm = conn::Kvm::open(host)?;
+            let seen = kvm.present_certificate()?;
+            println!("{host} presents the certificate with fingerprint {seen}");
+            println!(
+                "{}",
+                if kvm.knows_certificate() { "it is the one remembered" } else { "none is remembered yet for this KVM (the first sign-in remembers it)" }
+            );
+            Ok(())
+        }
+        ["check", host] => {
+            let good = conn::Kvm::open(host)?.check()?;
+            println!("{}", if good { "signed in" } else { "not signed in: the token is no longer good" });
+            if good {
+                Ok(())
+            } else {
+                Err(format!("run: kvmdeck login {host}"))
+            }
+        }
+        ["type", host, "-"] => {
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text).map_err(|e| format!("cannot read the text: {e}"))?;
+            // One final line end is how a shell ends its output, not an Enter the writer meant.
+            let text = text.strip_suffix('\n').unwrap_or(&text);
+            send(host, &keys::steps_for(text)?, hold, gap)
+        }
+        ["type", host, text] => send(host, &keys::steps_for(text)?, hold, gap),
+        ["release", host] => send(host, &keys::release_all(), hold, Duration::from_millis(2)),
+        ["key", host, names @ ..] if !names.is_empty() => {
+            let mut steps = Vec::new();
+            for name in names {
+                let key = keys::known(name).ok_or(format!("{name} is not a key name the KVM knows"))?;
+                steps.extend([(key, true), (key, false)]);
+            }
+            send(host, &steps, hold, gap)
+        }
+        _ => Err("that is not a command kvmdeck knows. See: kvmdeck --help".into()),
+    }
+}
+
+fn login(host: &str, user: &str, password_stdin: bool) -> Result<(), String> {
+    let kvm = conn::Kvm::open(host)?;
+    let password = if password_stdin {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map_err(|e| format!("cannot read the password: {e}"))?;
+        line.trim_end_matches(['\n', '\r']).to_string()
+    } else {
+        rpassword::prompt_password(format!("password for {user} on {host}: ")).map_err(|e| format!("cannot read the password: {e}"))?
+    };
+    if password.is_empty() {
+        return Err("no password given".into());
+    }
+    let first = !kvm.knows_certificate();
+    kvm.login(user, &password)?;
+    if first {
+        kvm.remember_certificate()?;
+        println!("first sign-in to {host}: remembered its certificate, fingerprint {}", kvm.seen_certificate().unwrap_or_default());
+    }
+    println!("signed in to {host} as {user}");
+    Ok(())
+}
+
+fn send(host: &str, steps: &[keys::Step], hold: Duration, gap: Duration) -> Result<(), String> {
+    let kvm = conn::Kvm::open(host)?;
+    if !kvm.knows_certificate() {
+        return Err(format!("{host} is not known yet. Run: kvmdeck login {host}"));
+    }
+    let (mut channel, version) = kvm.channel()?;
+    let sent = conn::send_steps(&mut channel, steps, hold, gap, &STOP)?;
+    channel.close(None).ok();
+    channel.flush().ok();
+    let presses = steps[..sent].iter().filter(|s| s.1).count();
+    if sent < steps.len() {
+        println!("stopped: sent {presses} key presses to {host} and let go of every key (server {version})");
+    } else {
+        println!("sent {presses} key presses and {} releases to {host} (server {version})", sent - presses);
+    }
+    Ok(())
+}

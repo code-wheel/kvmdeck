@@ -1,0 +1,61 @@
+# kvmdeck
+
+Reach a computer through a PiKVM-style remote KVM, with no browser.
+
+First target: the GL.iNet Comet, on Linux. Its maker ships desktop apps for Windows and macOS. On Linux
+you get a web page. kvmdeck is a small native program that talks to the KVM's own server directly.
+
+## Status: early
+
+- **Works today:** sign in, type text, tap keys by name, let go of stuck keys.
+- **Next:** a window with the picture, keyboard and mouse. See [ROADMAP.md](ROADMAP.md).
+- **How far it is proven:** the tests run the real program against a stand-in KVM server. The first full
+  run against a real Comet is still to come. Expect rough edges.
+- **PiKVM:** the Comet's server is a fork of PiKVM's, and kvmdeck uses the interface PiKVM documents, so
+  it should work there too. Nobody has tried it yet.
+
+## Use
+
+```
+kvmdeck login HOST          # asks for the KVM's password, once
+kvmdeck type HOST "hello"   # types on the far computer
+kvmdeck key HOST Enter      # taps keys by name
+kvmdeck release HOST        # lets go of every key (for a key stuck down)
+kvmdeck check HOST          # is the sign-in still good
+kvmdeck cert HOST           # which certificate the KVM presents
+kvmdeck --help
+```
+
+`HOST` is the KVM's name or address on your network, like `192.168.1.50`.
+
+- **Your password is never kept.** Sign-in keeps a session token in `~/.config/kvmdeck/`, readable by you only.
+- **The KVM's certificate is remembered at the first sign-in.** If another one shows up later, kvmdeck stops
+  before it sends a password or a key.
+- **No key is left down.** Stop it part-way with Ctrl+C and it lets go of what it holds first.
+- **US layout.** A character it cannot type stops the whole text, so nothing goes missing quietly.
+
+## Build
+
+```
+cargo build --release
+```
+
+Needs Rust and nothing else: no system libraries.
+
+## Test
+
+```
+cargo test                   # unit tests, and end-to-end tests against a stand-in KVM on this machine
+bash e2e/judge-test.sh       # tests the judge (needs an X11 desktop; covers the screen for a minute)
+bash e2e/live.sh HOST        # the live suite, run on the computer the KVM controls, after a sign-in
+```
+
+`e2e/judge.sh` runs on the computer the KVM controls and says what really arrived there, character by
+character, and which keys were never let go. It works for anything that types through the KVM, a web page
+and a person included. If your KVM's web page drops or repeats keys, it can show you which ones.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
+
+kvmdeck is an independent project. It is not made or endorsed by GL.iNet or by PiKVM.
