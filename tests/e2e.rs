@@ -82,7 +82,7 @@ fn a_wrong_password_keeps_nothing() {
     let (fake, dir) = (Fake::start(Mode::Normal), settings());
     let (code, said) = kvmdeck(&dir, &["login", &fake.host(), "--password-stdin"], Some("not the password\n"));
     assert_eq!(code, 1);
-    assert!(said.contains("refused that user and password"), "{said}");
+    assert!(said.contains("refused that password for the user \"admin\"") && said.contains("own web page") && said.contains("--show-password"), "{said}");
     assert_eq!(std::fs::read_dir(dir.join("kvmdeck")).unwrap().count(), 0, "something was kept after a refused sign-in");
     let (code, said) = kvmdeck(&dir, &["type", &fake.host(), "a"], None);
     assert_eq!(code, 1, "{said}");
@@ -202,4 +202,22 @@ fn stopping_part_way_lets_go_of_the_key_it_was_holding() {
     assert_eq!(out.status.code(), Some(130));
     assert!(String::from_utf8_lossy(&out.stdout).contains("let go of every key"), "{}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(fake.events(), pairs(&[("KeyA", true), ("KeyA", false)]), "KeyA must be released and KeyB never pressed");
+}
+
+#[test]
+fn the_password_can_be_shown_as_it_is_typed() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    let (code, said) = kvmdeck(&dir, &["login", &fake.host(), "--show-password"], Some(&format!("{PASSWORD}\n")));
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("it shows as you type"), "the prompt should warn that the password will show: {said}");
+    assert_eq!(fake.seen.lock().unwrap().logins, vec![("admin".to_string(), PASSWORD.to_string())]);
+}
+
+#[test]
+fn a_six_digit_code_typed_after_the_password_goes_along_with_it() {
+    // KVMs of this family that ask for a code want it stuck to the end of the password.
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    let (code, _) = kvmdeck(&dir, &["login", &fake.host(), "--password-stdin"], Some(&format!("{PASSWORD}123456\n")));
+    assert_eq!(code, 1, "the stand-in has no code switched on, so this must be refused");
+    assert_eq!(fake.seen.lock().unwrap().logins, vec![("admin".to_string(), format!("{PASSWORD}123456"))], "the code must reach the KVM unchanged");
 }

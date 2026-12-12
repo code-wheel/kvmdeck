@@ -41,6 +41,9 @@ kvmdeck --help
 
 `HOST` is the KVM's name or address on your network, like `192.168.1.50`.
 
+- **Signing in:** the user is `admin`, as on the KVM's own web page, and the password is the one you type
+  there. If your KVM asks for a 6-digit code, type it right after the password, with no space.
+  `--show-password` shows what you type.
 - **Your password is never kept.** Sign-in keeps a session token in `~/.config/kvmdeck/`, readable by you only.
 - **The KVM's certificate is remembered at the first sign-in.** If another one shows up later, kvmdeck stops
   before it sends a password or a key.

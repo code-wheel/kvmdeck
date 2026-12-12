@@ -174,7 +174,11 @@ impl Kvm {
         let url = format!("https://{}/api/auth/login", self.host);
         let reply = match self.agent().post(&url).send_form(&[("user", user), ("passwd", password), ("expire", "0")]) {
             Ok(reply) => reply,
-            Err(ureq::Error::Status(403, _)) => return Err("the KVM refused that user and password".into()),
+            Err(ureq::Error::Status(403, _)) => {
+                return Err(format!(
+                    "the KVM refused that password for the user \"{user}\".\n  It is the password you type on the KVM's own web page (that page signs in as \"admin\" too).\n  If the KVM asks for a 6-digit code, type it right after the password, with no space.\n  To see what you type, add --show-password. Go gently: too many wrong tries lock the sign-in for a while."
+                ))
+            }
             Err(ureq::Error::Status(429, _)) => return Err("too many tries: the KVM asks you to wait before the next one".into()),
             Err(ureq::Error::Status(code, _)) => return Err(format!("the KVM answered {code} to the sign-in")),
             Err(e) => return Err(format!("cannot reach {}: {e}", self.host)),

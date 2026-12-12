@@ -21,6 +21,7 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
 
   --hold MS           how long each key stays down (default 40)
   --gap MS            the pause after each key comes up (default 20)
+  --show-password     with login: show the password as you type it
   --password-stdin    with login: read the password from standard input, for scripts
   --version           print the version
 
@@ -32,7 +33,8 @@ pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
-        println!("kvmdeck {}", env!("CARGO_PKG_VERSION"));
+        // Release builds are made with KVMDECK_COMMIT set, so a build can say exactly what it is.
+        println!("kvmdeck {}{}", env!("CARGO_PKG_VERSION"), option_env!("KVMDECK_COMMIT").map(|c| format!(" ({c})")).unwrap_or_default());
         return;
     }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
@@ -69,6 +71,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     let hold = take_ms(&mut args, "--hold", 40)?;
     let gap = take_ms(&mut args, "--gap", 20)?;
     let password_stdin = take_switch(&mut args, "--password-stdin");
+    let show_password = take_switch(&mut args, "--show-password");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     // The text to type may itself start with "--", so only the words before it are checked for stray options.
     let checked = if words.first() == Some(&"type") { &words[..words.len().min(2)] } else { &words[..] };
@@ -76,8 +79,8 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
         return Err(format!("{unknown} is not an option kvmdeck knows. See: kvmdeck --help"));
     }
     match words.as_slice() {
-        ["login", host] => login(host, "admin", password_stdin),
-        ["login", host, user] => login(host, user, password_stdin),
+        ["login", host] => login(host, "admin", password_stdin, show_password),
+        ["login", host, user] => login(host, user, password_stdin, show_password),
         ["cert", host] => {
             let kvm = conn::Kvm::open(host)?;
             let seen = kvm.present_certificate()?;
@@ -119,9 +122,12 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn login(host: &str, user: &str, password_stdin: bool) -> Result<(), String> {
+fn login(host: &str, user: &str, password_stdin: bool, show_password: bool) -> Result<(), String> {
     let kvm = conn::Kvm::open(host)?;
-    let password = if password_stdin {
+    if show_password && !password_stdin {
+        eprint!("password for {user} on {host} (it shows as you type): ");
+    }
+    let password = if password_stdin || show_password {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).map_err(|e| format!("cannot read the password: {e}"))?;
         line.trim_end_matches(['\n', '\r']).to_string()
