@@ -93,11 +93,22 @@ impl Window {
             .unwrap();
         let (pid, title) = (child.id().to_string(), format!("kvmdeck: {}", fake.host()));
         let mut window = Window { child, id: String::new() };
-        wait_for("the window to open", 15, || {
+        let until = Instant::now() + Duration::from_secs(15);
+        loop {
             // A desktop may make a frame window with the same title, so ask for the one our own program owns.
             window.id = xdo(&["search", "--all", "--pid", &pid, "--name", &title]).lines().next().unwrap_or("").to_string();
-            !window.id.is_empty()
-        });
+            if !window.id.is_empty() {
+                break;
+            }
+            // If it has not opened, say what the program itself said: that is the reason.
+            if let Some(code) = window.ended() {
+                let mut said = String::new();
+                std::io::Read::read_to_string(window.child.stderr.as_mut().unwrap(), &mut said).ok();
+                panic!("kvmdeck ended (code {code}) before its window opened: {said}");
+            }
+            assert!(Instant::now() < until, "waited 15 s for the window to open, and kvmdeck is still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         wait_for("the first pictures", 15, || window.title().contains("pictures a second"));
         window.take_keyboard();
         window
@@ -583,4 +594,19 @@ fn the_picture_can_be_held_to_a_plainer_way_by_hand() {
     let window = Window::open_with(&fake, &dir, &["--picture", "jpeg"]);
     wait_for("the JPEG run when asked for", 10, || window.title().contains(", live JPEG, "));
     assert_eq!(fake.seen.lock().unwrap().video_frames_sent, 0);
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn video_that_comes_without_its_header_is_started_afresh_and_then_shows() {
+    // What a real Comet did: frames came, and the decoder could begin none of them.
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    fake.headerless.store(true, std::sync::atomic::Ordering::SeqCst);
+    sign_in(&fake, &dir);
+    let window = Window::open(&fake, &dir);
+    wait_for("H.264 video after the fresh start", 20, || window.title().contains(", live H.264, "));
+    assert_picture(&window);
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.video_restarts, 1, "the KVM's video should have been started afresh once, and only once");
+    assert_eq!((seen.live_pictures_sent, seen.pictures_served), (0, 0), "no lesser way should have been needed");
 }

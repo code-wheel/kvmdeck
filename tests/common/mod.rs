@@ -40,7 +40,11 @@ pub struct Seen {
     pub key_frames_asked: usize,
     /// Every `set_params` request: what it asked for.
     pub params_set: Vec<String>,
+    /// Times the client asked for the video to be started afresh.
+    pub video_restarts: usize,
     pub sessions_opened: usize,
+    /// Live channels the server closed because the client stopped answering its "are you there".
+    pub dropped_for_silence: usize,
 }
 
 pub struct Fake {
@@ -57,6 +61,9 @@ pub struct Fake {
     pub encoding_h264: Arc<AtomicBool>,
     /// The video route connects and answers, but never sends a frame, whatever is asked.
     pub video_stuck: Arc<AtomicBool>,
+    /// The video route sends frames that lack the stream header (as when a client joins a stream that does
+    /// not repeat it), until the video is started afresh with `/api/streamer/reset`.
+    pub headerless: Arc<AtomicBool>,
     /// The KVM is running its own video pipeline for its web page, as a Comet does by default. The standard
     /// video program is then off: the H.264 route is silent and the run of JPEGs is not there, until a
     /// client asks for the standard one with `set_params?gl_webrtc=false`. It starts out ON.
@@ -113,6 +120,8 @@ impl Fake {
         let (encoding2, stuck2) = (encoding_h264.clone(), video_stuck.clone());
         let own_pipeline = Arc::new(AtomicBool::new(true));
         let own2 = own_pipeline.clone();
+        let headerless = Arc::new(AtomicBool::new(false));
+        let headerless2 = headerless.clone();
         let (seen2, good2, stop2, live2, cuts2, letting2) = (seen.clone(), token_good.clone(), stop.clone(), live.clone(), cuts.clone(), letting_in.clone());
         let thread = std::thread::spawn(move || {
             while !stop2.load(Ordering::SeqCst) {
@@ -126,6 +135,7 @@ impl Fake {
                             encoding_h264: encoding2.clone(),
                             video_stuck: stuck2.clone(),
                             own_pipeline: own2.clone(),
+                            headerless: headerless2.clone(),
                             live: live2.clone(),
                             cuts: cuts2.clone(),
                             letting_in: letting2.clone(),
@@ -146,6 +156,7 @@ impl Fake {
             encoding_h264,
             video_stuck,
             own_pipeline,
+            headerless,
             live,
             cuts,
             letting_in,
@@ -206,6 +217,7 @@ pub struct Lines {
     encoding_h264: Arc<AtomicBool>,
     video_stuck: Arc<AtomicBool>,
     own_pipeline: Arc<AtomicBool>,
+    headerless: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     cuts: Arc<AtomicUsize>,
     letting_in: Arc<AtomicBool>,
@@ -261,6 +273,14 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", jpeg.len()).ok();
         s.write_all(&jpeg).ok();
         s.flush().ok();
+    } else if first.starts_with("POST /api/streamer/reset") {
+        if !signed_in {
+            return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
+        }
+        // The video program starts afresh: from here on the stream begins with its header again.
+        lines.headerless.store(false, Ordering::SeqCst);
+        seen.lock().unwrap().video_restarts += 1;
+        answer(&mut s, "200 OK", r#"{"ok": true, "result": {}}"#);
     } else if first.starts_with("GET /api/streamer ") {
         if !signed_in {
             return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
@@ -325,6 +345,16 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
             }
             let sending = !lines.own_pipeline.load(Ordering::SeqCst) && lines.encoding_h264.load(Ordering::SeqCst) && !lines.video_stuck.load(Ordering::SeqCst);
             if let Some(encoder) = encoder.as_mut().filter(|_| sending && last_frame.elapsed() >= Duration::from_millis(33)) {
+                if lines.headerless.load(Ordering::SeqCst) {
+                    // A piece of picture with no header before it: real H.264 markings, nothing a decoder can begin from.
+                    last_frame = Instant::now();
+                    key_wanted = true; // once the video is started afresh, begin with a key frame
+                    if ws.send(Message::Binary(vec![1, 0, 0, 0, 0, 1, 0x41, 0x9a, 0x24, 0x6c, 0x41, 0x7f, 0xfe, 0xc4, 0xb0])).is_err() {
+                        break;
+                    }
+                    seen.lock().unwrap().video_frames_sent += 1;
+                    continue;
+                }
                 if key_wanted {
                     encoder.force_intra_frame();
                 }
@@ -382,6 +412,9 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         let cuts_at_start = lines.cuts.load(Ordering::SeqCst);
         seen.lock().unwrap().sessions_opened += 1;
         let mut ws = WebSocket::from_raw_socket(s, Role::Server, None);
+        // Like the real server: every so often it asks "are you there", and a client that has not answered
+        // by the next time is cut off.
+        let (mut asked_at, mut answered) = (Instant::now(), true);
         // Like the real server: some state first, then the "loop" event that says it is ready for events.
         ws.send(Message::Text(r#"{"event_type": "hid", "event": {"online": true}}"#.into())).ok();
         ws.send(Message::Text(r#"{"event_type": "loop", "event": {"version": {"major": 4, "minor": 16}}}"#.into())).ok();
@@ -400,9 +433,19 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                         event["event"]["state"].as_bool().unwrap(),
                     ));
                 }
+                Ok(Message::Pong(_)) => answered = true,
                 Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                     if lines.cuts.load(Ordering::SeqCst) != cuts_at_start {
                         break; // cut: the connection just goes, with no goodbye
+                    }
+                    if asked_at.elapsed() >= Duration::from_secs(3) {
+                        if !answered {
+                            seen.lock().unwrap().dropped_for_silence += 1;
+                            break; // it never answered: gone, as far as the server can tell
+                        }
+                        answered = false;
+                        asked_at = Instant::now();
+                        ws.send(Message::Ping(Vec::new())).ok();
                     }
                 }
                 Ok(Message::Close(_)) | Err(_) => break,

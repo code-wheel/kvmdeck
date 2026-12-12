@@ -191,8 +191,26 @@ fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
     };
     let (mut showed_pictures, mut bad_in_a_row, mut bytes) = (false, 0, 0);
     // What came before the first picture, in case none ever does: that is what tells us why.
-    let (opened, mut frames, mut first, mut trouble) = (Instant::now(), 0, Vec::<Vec<u8>>::new(), String::new());
+    let (mut opened, mut frames, mut first, mut trouble) = (Instant::now(), 0, Vec::<Vec<u8>>::new(), String::new());
+    let mut tried_afresh = false;
     while !stop.load(Ordering::SeqCst) {
+        if !showed_pictures && !tried_afresh && frames > 0 && opened.elapsed() > Duration::from_secs(4) {
+            // Frames come but no picture. Two causes can be put right from here, and both end in starting the
+            // KVM's video afresh, because a stream started afresh begins with the header a decoder needs:
+            // the KVM is still sending H.265 (ask for H.264 once more first), or we joined an H.264 stream
+            // that does not repeat its header.
+            tried_afresh = true;
+            let cause = crate::probe::kind(&first);
+            if cause == crate::probe::Kind::H265 {
+                kvm.set_param("video_format=0").ok();
+            }
+            if cause == crate::probe::Kind::H265 || cause == (crate::probe::Kind::H264 { header: None }) {
+                eprintln!("kvmdeck: the video gave no picture ({}): starting the KVM's video afresh", crate::probe::why_no_picture(&first));
+                kvm.restart_video().ok();
+                first.clear();
+                opened = Instant::now(); // a fresh start gets a fresh wait
+            }
+        }
         if !showed_pictures && opened.elapsed() > FIRST_PICTURE {
             // A route that connects and then shows nothing must not keep the window waiting: say what was
             // seen, and let the next way have its turn.

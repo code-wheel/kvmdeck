@@ -291,6 +291,8 @@ fn the_report_says_what_the_kvms_picture_really_does() {
     let decoded: u32 = said.split("built-in decoder: ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
     assert!(decoded > 20, "the built-in decoder should have read the stand-in's video:\n{said}");
     assert!(fake.events().is_empty(), "a plain report must not type anything");
+    assert_eq!(fake.seen.lock().unwrap().dropped_for_silence, 0, "the report must keep answering the server while it is busy");
+    assert!(!said.contains("closed the live channel"), "{said}");
 }
 
 #[test]
@@ -327,8 +329,68 @@ fn the_report_can_be_typed_on_the_far_computer_and_only_in_harmless_characters()
             }
         }
     }
+    assert_eq!(fake.seen.lock().unwrap().dropped_for_silence, 0, "the server must not have cut the report off for silence");
     assert!(typed.starts_with("kvmdeck-report: kvmdeck "), "{typed}");
     assert!(typed.ends_with('\n') && typed.matches('\n').count() == 1, "one line, ended with Enter: {typed:?}");
     assert!(typed.contains("own pipeline off: 200") && typed.contains("H.264 route: "), "{typed}");
     assert!(typed.trim_end().chars().all(|c| c.is_ascii_alphanumeric() || " .,:/=-".contains(c)), "only harmless characters may be typed: {typed}");
+}
+
+#[test]
+fn a_long_text_is_typed_to_the_end_because_the_servers_checks_are_answered_on_the_way() {
+    // The server asks "are you there" as the typing goes and cuts off a client that does not answer.
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let text = "the quick brown fox jumps over the lazy dog ".repeat(3); // about eight seconds of typing
+    let (code, said) = kvmdeck(&dir, &["type", &fake.host(), text.trim()], None);
+    assert_eq!(code, 0, "{said}");
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.dropped_for_silence, 0, "the server cut the typing off for silence");
+    assert_eq!(seen.events.iter().filter(|(_, _, down)| *down).count(), text.trim().chars().count(), "every character must have been typed");
+}
+
+#[test]
+fn a_sign_in_can_be_passed_to_another_computer_over_ssh_without_the_password() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    // A stand-in for ssh: it runs the far command here, with another home folder as "the other computer".
+    let other_home = settings();
+    let ssh = dir.join("pretend-ssh");
+    std::fs::write(&ssh, "#!/bin/sh\nfor last; do :; done\nHOME=\"$PRETEND_FAR_HOME\" exec sh -c \"$last\"\n").unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kvmdeck"))
+        .args(["share-login", &fake.host(), "me@other-computer"])
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("KVMDECK_SSH", &ssh)
+        .env("PRETEND_FAR_HOME", &other_home)
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(!said.contains(TOKEN), "the token was printed: {said}");
+
+    // The other computer now has the certificate and the token, private to its user, and nothing else.
+    let there = other_home.join(".config/kvmdeck");
+    assert_eq!(std::fs::read_to_string(there.join(format!("{}.cert", fake.host()))).unwrap(), fake.fingerprint);
+    assert_eq!(std::fs::read_to_string(there.join(format!("{}.token", fake.host()))).unwrap(), TOKEN);
+    for file in std::fs::read_dir(&there).unwrap() {
+        assert_eq!(file.unwrap().metadata().unwrap().permissions().mode() & 0o077, 0, "a file passed on is readable by others");
+    }
+    // And it can use the KVM with them.
+    let (code, said) = kvmdeck(&other_home.join(".config"), &["check", &fake.host()], None);
+    assert_eq!((code, said.trim()), (0, "signed in"));
+    let (code, said) = kvmdeck(&other_home.join(".config"), &["key", &fake.host(), "Enter"], None);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(fake.events(), pairs(&[("Enter", true), ("Enter", false)]));
+
+    // A computer that says no is reported, not passed over.
+    std::fs::write(&ssh, "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kvmdeck"))
+        .args(["share-login", &fake.host(), "me@other-computer"])
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("KVMDECK_SSH", &ssh)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Permission denied (publickey)."), "{}", String::from_utf8_lossy(&out.stderr));
 }

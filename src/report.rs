@@ -7,6 +7,7 @@
 //! nothing can be copied across.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tungstenite::Message;
@@ -14,14 +15,39 @@ use tungstenite::Message;
 use crate::conn::{self, Channel, Kvm};
 use crate::probe;
 
-/// Read whatever the server has sent on the live channel, so its "are you there" checks get answered while
-/// the report is busy elsewhere.
-fn keep_alive(channel: &mut Channel) {
-    for _ in 0..20 {
-        match channel.read() {
-            Ok(Message::Close(_)) | Err(_) => return,
-            Ok(_) => {}
-        }
+/// Holds the live channel open while the report is busy elsewhere: a thread that does nothing but listen,
+/// so the server's "are you there" checks are answered. A server that gets no answer closes the channel,
+/// and with it stops its video. `hand_back` gives the channel back (None if the server closed it anyway).
+struct Keeper {
+    done: Arc<AtomicBool>,
+    thread: std::thread::JoinHandle<Option<Channel>>,
+}
+
+impl Keeper {
+    fn hold(mut channel: Channel) -> Keeper {
+        conn::quick_reads(&mut channel);
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        let thread = std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match channel.read() {
+                    Ok(Message::Close(_)) => return None,
+                    Ok(_) => {}
+                    Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                        channel.flush().ok(); // lets the answer to an "are you there" out
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => return None,
+                }
+            }
+            Some(channel)
+        });
+        Keeper { done, thread }
+    }
+
+    fn hand_back(self) -> Option<Channel> {
+        self.done.store(true, Ordering::SeqCst);
+        self.thread.join().ok().flatten()
     }
 }
 
@@ -154,8 +180,8 @@ pub fn run(host: &str, type_it: bool, stop: &AtomicBool) -> Result<(), String> {
         return Err(format!("{host} is not known yet. Run: kvmdeck login {host}"));
     }
     // A live channel that asks for the picture, as the window's does: the KVM runs its video only for one.
-    let (mut channel, version) = kvm.channel(true)?;
-    conn::quick_reads(&mut channel);
+    let (channel, version) = kvm.channel(true)?;
+    let keeper = Keeper::hold(channel);
     let mut lines = vec![format!(
         "kvmdeck {}{}, KVM server {version}",
         env!("CARGO_PKG_VERSION"),
@@ -168,7 +194,6 @@ pub fn run(host: &str, type_it: bool, stop: &AtomicBool) -> Result<(), String> {
     let (began, mut state) = (Instant::now(), serde_json::Value::Null);
     let mut up = false;
     while began.elapsed() < Duration::from_secs(8) && !up {
-        keep_alive(&mut channel);
         match kvm.streamer_state() {
             Ok(now) => {
                 up = !now["result"]["streamer"].is_null();
@@ -191,13 +216,13 @@ pub fn run(host: &str, type_it: bool, stop: &AtomicBool) -> Result<(), String> {
         lines.push(format!("source: {}", short(&state["result"]["streamer"]["source"], 220)));
         lines.push(format!("h264: {}", short(&state["result"]["streamer"]["h264"], 220)));
     }
-    keep_alive(&mut channel);
     lines.push(format!("H.264 route: {}", video_route(&kvm, stop)));
-    keep_alive(&mut channel);
     lines.push(format!("JPEG route: {}", jpeg_route(&kvm)));
-    keep_alive(&mut channel);
     lines.push(format!("stills: {}", stills(&kvm)));
-    keep_alive(&mut channel);
+    let held = keeper.hand_back();
+    if held.is_none() {
+        lines.push("note: the KVM closed the live channel while this report ran".to_string());
+    }
 
     for line in &lines {
         println!("{line}");
@@ -208,10 +233,19 @@ pub fn run(host: &str, type_it: bool, stop: &AtomicBool) -> Result<(), String> {
         eprintln!("typing the report on the far computer ({} characters)", text.chars().count());
         let mut steps = crate::keys::steps_for(&text)?;
         steps.extend([("Enter", true), ("Enter", false)]);
+        // Type on the channel held all along, or on a fresh one if the KVM closed that.
+        let mut channel = match held {
+            Some(channel) => channel,
+            None => kvm.channel(false)?.0,
+        };
         conn::send_steps(&mut channel, &steps, Duration::from_millis(15), Duration::from_millis(10), stop)?;
+        channel.close(None).ok();
+        channel.flush().ok();
+        eprintln!("typed");
+    } else if let Some(mut channel) = held {
+        channel.close(None).ok();
+        channel.flush().ok();
     }
-    channel.close(None).ok();
-    channel.flush().ok();
     Ok(())
 }
 

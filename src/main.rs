@@ -17,6 +17,8 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
   kvmdeck login HOST [USER]     sign in (asks for the password; keeps a session token, never the password)
   kvmdeck cert HOST             show the certificate the KVM presents, and whether it is the remembered one
   kvmdeck check HOST            is the sign-in still good
+  kvmdeck share-login HOST YOU@OTHER   let another computer of yours use this sign-in (copied there over ssh;
+                                no password needed)
   kvmdeck view HOST             open a window on the far computer: its picture, your keyboard and mouse
       --clipboard YOU@FAR       share the clipboard with the far computer, like a virtual machine does: copy on
                                 one, paste on the other. FAR is the far computer itself (not the KVM), reached by
@@ -152,6 +154,11 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             view::run(host, kvm.clipboard(), skip_ways)
         }
         ["report", host] => report::run(host, type_it, &STOP),
+        ["share-login", host, target] => {
+            conn::Kvm::open(host)?.share_login(target)?;
+            println!("{target} can now use this sign-in to {host}");
+            Ok(())
+        }
         // The helper the window starts on the far computer for the shared clipboard. Not run by hand.
         ["clip-agent"] => share::agent(),
         ["release", host] => send(host, &keys::release_all(), hold, Duration::from_millis(2)),

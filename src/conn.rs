@@ -245,6 +245,50 @@ impl Kvm {
         }
     }
 
+    /// Have the KVM start its video program afresh. A stream started afresh begins with its header.
+    pub fn restart_video(&self) -> Result<u16, String> {
+        let url = format!("https://{}/api/streamer/reset", self.host);
+        match self.agent().post(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
+            Ok(reply) => Ok(reply.status()),
+            Err(ureq::Error::Status(code, _)) => Ok(code),
+            Err(e) => Err(format!("cannot reach {}: {e}", self.host)),
+        }
+    }
+
+    /// Let another computer of yours use this sign-in: copy the remembered certificate and the session token
+    /// there over ssh, into kvmdeck's own settings folder. The password is not involved; we never had it.
+    pub fn share_login(&self, target: &str) -> Result<(), String> {
+        let target = crate::share::ssh_address(target)?;
+        let cert =
+            fs::read_to_string(self.dir.join(format!("{}.cert", self.host))).map_err(|_| format!("{0} is not known yet. Run: kvmdeck login {0}", self.host))?;
+        let token = self.token()?;
+        let plain = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric());
+        if !plain(cert.trim()) || !plain(&token) || self.host.contains(['[', ']']) {
+            return Err("this sign-in is not in a form that can be passed on".into());
+        }
+        // The two lines go in on standard input, never on a command line where others could see them.
+        let there = format!(
+            "umask 077; d=\"$HOME/.config/kvmdeck\"; mkdir -p \"$d\" && IFS= read -r cert && IFS= read -r token && printf %s \"$cert\" > \"$d/{0}.cert\" && printf %s \"$token\" > \"$d/{0}.token\" && echo kept",
+            self.host
+        );
+        let ssh = std::env::var("KVMDECK_SSH").unwrap_or_else(|_| "ssh".to_string());
+        let mut child = std::process::Command::new(&ssh)
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target, &there])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run {ssh}: {e}"))?;
+        child.stdin.take().unwrap().write_all(format!("{}\n{token}\n", cert.trim()).as_bytes()).ok();
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if String::from_utf8_lossy(&out.stdout).trim() == "kept" {
+            Ok(())
+        } else {
+            let said = String::from_utf8_lossy(&out.stderr);
+            Err(format!("could not pass the sign-in to {target}: {}", said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("ssh gave no reason")))
+        }
+    }
+
     /// What the KVM says about its video right now, as it gives it.
     pub fn streamer_state(&self) -> Result<serde_json::Value, String> {
         let url = format!("https://{}/api/streamer", self.host);
@@ -490,9 +534,19 @@ pub fn quick_reads(socket: &mut Channel) {
 pub fn send_steps(socket: &mut Channel, steps: &[Step], hold: Duration, gap: Duration, stop: &AtomicBool) -> Result<usize, String> {
     let mut down: Vec<&'static str> = Vec::new();
     let mut sent = 0;
+    // A long text takes a while, and the server asks "are you there" as it goes. One that gets no answer
+    // closes the channel. So listen for a moment now and then.
+    quick_reads(socket);
+    let mut listened = Instant::now();
     for step in steps {
         if stop.load(Ordering::SeqCst) {
             break;
+        }
+        if listened.elapsed() >= Duration::from_millis(500) {
+            listened = Instant::now();
+            if let Ok(Message::Close(_)) = socket.read() {
+                return Err("the KVM closed the live channel part-way".into());
+            }
         }
         socket.send(Message::Text(message(*step))).map_err(|e| format!("the live channel broke while sending {}: {e}", step.0))?;
         sent += 1;

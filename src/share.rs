@@ -159,12 +159,18 @@ pub fn agent() -> Result<(), String> {
     Ok(())
 }
 
-/// The command that starts the helper on the far computer over ssh. It must be signed in to without a
-/// password (ssh keys), and kvmdeck must be installed there.
-pub fn over_ssh(target: &str) -> Result<String, String> {
+/// A plain ssh address and nothing else: it ends up on a command line.
+pub fn ssh_address(target: &str) -> Result<&str, String> {
     if target.is_empty() || target.starts_with('-') || !target.chars().all(|c| c.is_ascii_alphanumeric() || "@._:-".contains(c)) {
         return Err(format!("{target:?} does not look like an ssh address (like you@192.168.1.60)"));
     }
+    Ok(target)
+}
+
+/// The command that starts the helper on the far computer over ssh. It must be signed in to without a
+/// password (ssh keys), and kvmdeck must be installed there.
+pub fn over_ssh(target: &str) -> Result<String, String> {
+    let target = ssh_address(target)?;
     Ok(format!(
         "ssh -o BatchMode=yes -o ConnectTimeout=5 {target} 'command -v kvmdeck >/dev/null && exec kvmdeck clip-agent; exec \"$HOME/.local/bin/kvmdeck\" clip-agent'"
     ))

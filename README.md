@@ -45,6 +45,7 @@ kvmdeck release HOST        # lets go of every key (for a key stuck down)
 kvmdeck report HOST         # looks at how the KVM's picture really behaves, and says it in a few lines
 kvmdeck report HOST --type-it   # the same, and types the report on the far computer
 kvmdeck check HOST          # is the sign-in still good
+kvmdeck share-login HOST you@other-computer   # let another computer of yours use this sign-in (over ssh)
 kvmdeck cert HOST           # which certificate the KVM presents
 kvmdeck --help
 ```
