@@ -9,8 +9,9 @@ you get a web page. kvmdeck is a small native program that talks to the KVM's ow
 
 - **Works today:** sign in; a window with the far screen's picture and your keyboard and mouse; type text;
   tap keys by name; let go of stuck keys.
-- **The picture is a string of still pictures for now,** fetched one after another. Live video comes later.
-  See [ROADMAP.md](ROADMAP.md).
+- **The picture is the KVM's live motion-JPEG run.** A KVM that has none is asked for one still after another
+  instead; the title bar says which you have. See [ROADMAP.md](ROADMAP.md).
+- **If the connection drops, the window stays** and gets it back by itself.
 - **How far it is proven:** the tests run the real program, window included, against a stand-in KVM server.
   On a real Comet, sign-in and the window have worked from one Linux desktop (December 2026). Nothing has
   been measured there yet. Expect rough edges.
@@ -34,6 +35,7 @@ kvmdeck login HOST          # asks for the KVM's password, once
 kvmdeck view HOST           # a window on the far computer: its picture, your keyboard and mouse
 kvmdeck type HOST "hello"   # types on the far computer
 kvmdeck key HOST Enter      # taps keys by name
+kvmdeck key HOST ControlLeft+AltLeft+Delete   # presses keys together
 kvmdeck release HOST        # lets go of every key (for a key stuck down)
 kvmdeck check HOST          # is the sign-in still good
 kvmdeck cert HOST           # which certificate the KVM presents
@@ -51,7 +53,8 @@ kvmdeck --help
 - **No key is left down.** Stop it part-way with Ctrl+C and it lets go of what it holds first. The window
   does the same when it closes or when another window takes the keyboard.
 - **In the window, keys go to the far computer by position,** so the far computer's own layout applies. Keys
-  your desktop takes for itself (Alt+Tab, the Super key) do not reach it.
+  your desktop takes for itself (Alt+Tab, the Super key) do not reach it: send those from a terminal with
+  `kvmdeck key HOST AltLeft+Tab` or `kvmdeck key HOST MetaLeft`.
 - **US layout.** A character it cannot type stops the whole text, so nothing goes missing quietly.
 
 ## Build

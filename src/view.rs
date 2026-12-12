@@ -5,7 +5,7 @@
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tungstenite::Message;
@@ -30,7 +30,11 @@ struct Frame {
 enum Wake {
     /// A new picture, or news about why there is none, is in `Shared`.
     Picture,
-    /// The connection is gone, and why.
+    /// The live channel dropped, and why. kvmdeck is trying to get it back.
+    Dropped(String),
+    /// The live channel is back.
+    Back,
+    /// It cannot go on, and why.
     Lost(String),
 }
 
@@ -38,39 +42,88 @@ enum Wake {
 struct Shared {
     frame: Option<Frame>,
     trouble: Option<String>,
+    /// The picture comes as a live run, not as stills asked for one by one.
+    live: bool,
 }
 
-/// Keeps the live channel: sends what the window hands it, and listens so the server's own messages
-/// (and its "are you there" checks) are answered. Ends when the window drops its end of `todo`.
-fn keep_channel(mut socket: Channel, todo: Receiver<String>, wake: EventLoopProxy<Wake>) {
-    conn::quick_reads(&mut socket);
-    let lost = |why: String| {
-        wake.send_event(Wake::Lost(why)).ok();
-    };
+/// How one stretch of the live channel ended.
+enum Ended {
+    WindowClosed,
+    Broke(String),
+}
+
+/// Sends what the window hands over, and listens so the server's own messages (and its "are you there"
+/// checks) are answered. Returns when the window closes or the connection breaks.
+fn carry(socket: &mut Channel, todo: &Receiver<String>) -> Ended {
     loop {
         loop {
             match todo.try_recv() {
                 Ok(text) => {
                     if let Err(e) = socket.send(Message::Text(text)) {
-                        return lost(format!("the connection to the KVM broke: {e}"));
+                        return Ended::Broke(format!("the connection to the KVM broke: {e}"));
                     }
                 }
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    // The window is closing. It let go of everything just before; give the server a moment
-                    // to act on that (it throws away what is still waiting when a session closes).
-                    std::thread::sleep(conn::LINGER);
-                    socket.close(None).ok();
-                    socket.flush().ok();
-                    return;
-                }
+                Err(TryRecvError::Disconnected) => return Ended::WindowClosed,
             }
         }
         match socket.read() {
-            Ok(Message::Close(_)) => return lost("the KVM closed the connection".into()),
+            Ok(Message::Close(_)) => return Ended::Broke("the KVM closed the connection".into()),
             Ok(_) => {}
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(e) => return lost(format!("the connection to the KVM broke: {e}")),
+            Err(e) => return Ended::Broke(format!("the connection to the KVM broke: {e}")),
+        }
+    }
+}
+
+/// Throw away what the window handed over while there was no connection: it must not arrive late.
+/// False when the window has closed.
+fn forget_waiting(todo: &Receiver<String>) -> bool {
+    loop {
+        match todo.try_recv() {
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+}
+
+/// Keeps the live channel for as long as the window is open. When the connection breaks it opens a new
+/// one, again and again, until that works, the window closes, or the KVM says the sign-in has run out.
+fn keep_channel(kvm: Arc<Kvm>, mut socket: Channel, todo: Receiver<String>, wake: EventLoopProxy<Wake>, done: Sender<()>) {
+    let _done = done; // dropped when this thread ends, which is how the window knows
+    loop {
+        conn::quick_reads(&mut socket);
+        match carry(&mut socket, &todo) {
+            Ended::WindowClosed => {
+                // The window let go of everything just before; give the server a moment to act on that
+                // (it throws away what is still waiting when a session closes).
+                std::thread::sleep(conn::LINGER);
+                socket.close(None).ok();
+                socket.flush().ok();
+                return;
+            }
+            Ended::Broke(why) => {
+                if wake.send_event(Wake::Dropped(why)).is_err() {
+                    return;
+                }
+                socket = loop {
+                    if !forget_waiting(&todo) {
+                        return;
+                    }
+                    match kvm.channel(true) {
+                        Ok((socket, _)) => break socket,
+                        Err(why) if why.starts_with(conn::SIGNED_OUT) => {
+                            wake.send_event(Wake::Lost(why)).ok();
+                            return;
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                    }
+                };
+                if !forget_waiting(&todo) || wake.send_event(Wake::Back).is_err() {
+                    return;
+                }
+            }
         }
     }
 }
@@ -86,29 +139,143 @@ fn decode(jpeg: &[u8]) -> Result<Frame, String> {
     Ok(Frame { width, height, rgb })
 }
 
-/// Fetches pictures one after another, as fast as the KVM hands them out.
-fn fetch_pictures(kvm: Kvm, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<Wake>, stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::SeqCst) {
-        let began = Instant::now();
-        match kvm.snapshot().and_then(|jpeg| decode(&jpeg)) {
-            Ok(frame) => {
-                let mut shared = shared.lock().unwrap();
-                shared.frame = Some(frame);
-                shared.trouble = None;
+/// Where the newest picture of the live run waits to be drawn. A newer one replaces it: drawing an old
+/// picture late is worse than skipping it.
+#[derive(Default)]
+struct Newest {
+    picture: Mutex<Option<Result<Vec<u8>, String>>>,
+    news: Condvar,
+    unwanted: AtomicBool,
+}
+
+/// How a try at the live picture ended.
+enum Live {
+    Stopped,
+    SignedOut(String),
+    /// `none_here`: the KVM plainly has no live picture to give, so there is no point asking again.
+    Broke {
+        showed_pictures: bool,
+        none_here: bool,
+        why: String,
+    },
+}
+
+/// Shows the KVM's live picture for as long as it comes.
+fn show_live(kvm: &Kvm, publish: &impl Fn(Result<Frame, String>, bool) -> bool, stop: &AtomicBool) -> Live {
+    let mut pictures = match kvm.live_pictures() {
+        Ok(pictures) => pictures,
+        Err(why) if why.starts_with(conn::SIGNED_OUT) => return Live::SignedOut(why),
+        Err(why) => return Live::Broke { showed_pictures: false, none_here: why.starts_with("the KVM"), why },
+    };
+    let newest = Arc::new(Newest::default());
+    let for_reader = newest.clone();
+    // One thread only reads, so pictures never pile up unread on the line; this one draws the newest.
+    std::thread::spawn(move || loop {
+        let next = pictures.next_picture();
+        let ended = next.is_err();
+        *for_reader.picture.lock().unwrap() = Some(next);
+        for_reader.news.notify_one();
+        if ended || for_reader.unwanted.load(Ordering::SeqCst) {
+            return;
+        }
+    });
+    let mut showed_pictures = false;
+    loop {
+        let next = {
+            let mut picture = newest.picture.lock().unwrap();
+            loop {
+                if let Some(next) = picture.take() {
+                    break Some(next);
+                }
+                if stop.load(Ordering::SeqCst) {
+                    break None;
+                }
+                picture = newest.news.wait_timeout(picture, Duration::from_millis(200)).unwrap().0;
             }
-            Err(why) if why.starts_with(conn::SIGNED_OUT) => {
+        };
+        let frame = match next {
+            None => {
+                newest.unwanted.store(true, Ordering::SeqCst);
+                return Live::Stopped;
+            }
+            Some(jpeg) => jpeg.and_then(|jpeg| decode(&jpeg)),
+        };
+        match frame {
+            Ok(frame) => {
+                showed_pictures = true;
+                if !publish(Ok(frame), true) {
+                    newest.unwanted.store(true, Ordering::SeqCst);
+                    return Live::Stopped;
+                }
+            }
+            Err(why) => {
+                newest.unwanted.store(true, Ordering::SeqCst);
+                return Live::Broke { showed_pictures, none_here: false, why };
+            }
+        }
+    }
+}
+
+/// Keeps the window's picture fresh. First choice is the KVM's live picture. A KVM that has none, or whose
+/// live picture never starts, is asked for one still after another instead.
+fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<Wake>, stop: Arc<AtomicBool>) {
+    // Hand a picture (or the reason there is none) to the window. False when the window is gone.
+    let publish = |result: Result<Frame, String>, live: bool| -> bool {
+        {
+            let mut shared = shared.lock().unwrap();
+            shared.live = live;
+            match result {
+                Ok(frame) => {
+                    shared.frame = Some(frame);
+                    shared.trouble = None;
+                }
+                Err(why) => shared.trouble = Some(why),
+            }
+        }
+        wake.send_event(Wake::Picture).is_ok()
+    };
+    let mut tries_with_no_picture = 0;
+    while tries_with_no_picture < 3 {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match show_live(&kvm, &publish, &stop) {
+            Live::Stopped => return,
+            Live::SignedOut(why) => {
                 wake.send_event(Wake::Lost(why)).ok();
                 return;
             }
-            Err(why) => {
-                shared.lock().unwrap().trouble = Some(why);
-                std::thread::sleep(Duration::from_millis(500));
+            Live::Broke { showed_pictures, none_here, why } => {
+                tries_with_no_picture = if showed_pictures {
+                    0
+                } else if none_here {
+                    3
+                } else {
+                    tries_with_no_picture + 1
+                };
+                if tries_with_no_picture < 3 {
+                    if !publish(Err(why), true) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
             }
         }
-        if wake.send_event(Wake::Picture).is_err() {
+    }
+    while !stop.load(Ordering::SeqCst) {
+        let began = Instant::now();
+        let still = kvm.snapshot().and_then(|jpeg| decode(&jpeg));
+        let failed = still.is_err();
+        if let Err(why) = &still {
+            if why.starts_with(conn::SIGNED_OUT) {
+                wake.send_event(Wake::Lost(why.clone())).ok();
+                return;
+            }
+        }
+        if !publish(still, false) {
             return; // the window is gone
         }
-        std::thread::sleep(Duration::from_millis(15).saturating_sub(began.elapsed()));
+        std::thread::sleep(if failed { Duration::from_millis(500) } else { Duration::from_millis(15).saturating_sub(began.elapsed()) });
     }
 }
 
@@ -128,6 +295,9 @@ struct App {
     since: Instant,
     rate: u32,
     trouble: Option<String>,
+    live: bool,
+    /// The live channel is down, and why. Nothing typed reaches the far computer until it is back.
+    dropped: Option<String>,
     /// Why it ended, when that was not the user's choice.
     ended: Option<String>,
 }
@@ -168,10 +338,16 @@ impl App {
         let Some(window) = &self.window else { return };
         let picture = match (&self.frame, &self.trouble) {
             (_, Some(why)) => format!("no picture: {why}"),
-            (Some(frame), None) => format!("{}x{}, {} pictures a second", frame.width, frame.height, self.rate),
+            (Some(frame), None) => {
+                format!("{}x{}, {} pictures a second, {}", frame.width, frame.height, self.rate, if self.live { "live" } else { "stills" })
+            }
             (None, None) => "waiting for the first picture".to_string(),
         };
-        let keys = if self.focused { "keyboard and mouse go to the far computer" } else { "click here to use the far computer" };
+        let keys = match (&self.dropped, self.focused) {
+            (Some(_), _) => "connection lost, trying again",
+            (None, true) => "keyboard and mouse go to the far computer",
+            (None, false) => "click here to use the far computer",
+        };
         window.set_title(&format!("kvmdeck: {}  |  {picture}  |  {keys}", self.host));
     }
 
@@ -251,15 +427,27 @@ impl ApplicationHandler<Wake> for App {
                 self.ended = Some(why);
                 self.finish(event_loop);
             }
+            Wake::Dropped(why) => {
+                // The far computer's side of the session is gone, and with it whatever it was holding for us
+                // (the server lets go of everything when a session ends). So we hold nothing either.
+                self.held = Held::default();
+                self.dropped = Some(why);
+                self.retitle();
+            }
+            Wake::Back => {
+                self.dropped = None;
+                self.retitle();
+            }
             Wake::Picture => {
                 if crate::STOP.load(Ordering::SeqCst) {
                     return self.finish(event_loop);
                 }
-                let (frame, trouble) = {
+                let (frame, trouble, live) = {
                     let mut shared = self.shared.lock().unwrap();
-                    (shared.frame.take(), shared.trouble.clone())
+                    (shared.frame.take(), shared.trouble.clone(), shared.live)
                 };
-                let changed = trouble != self.trouble || (frame.is_some() && self.frame.is_none());
+                let changed = trouble != self.trouble || live != self.live || (frame.is_some() && self.frame.is_none());
+                self.live = live;
                 self.trouble = trouble;
                 if let Some(frame) = frame {
                     self.frame = Some(frame);
@@ -378,13 +566,15 @@ pub fn run(host: &str) -> Result<(), String> {
     if !kvm.knows_certificate() {
         return Err(format!("{host} is not known yet. Run: kvmdeck login {host}"));
     }
+    let kvm = Arc::new(kvm);
     let (socket, _) = kvm.channel(true)?;
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| format!("cannot open a window here: {e}"))?;
     let (todo, waiting) = mpsc::channel();
     let shared = Arc::new(Mutex::new(Shared::default()));
     let stop = Arc::new(AtomicBool::new(false));
-    let wake = event_loop.create_proxy();
-    let channel = std::thread::spawn(move || keep_channel(socket, waiting, wake));
+    let (wake, for_channel) = (event_loop.create_proxy(), kvm.clone());
+    let (done, channel_done) = mpsc::channel();
+    std::thread::spawn(move || keep_channel(for_channel, socket, waiting, wake, done));
     let (wake, for_pictures, stop_pictures) = (event_loop.create_proxy(), shared.clone(), stop.clone());
     std::thread::spawn(move || fetch_pictures(kvm, for_pictures, wake, stop_pictures));
 
@@ -404,6 +594,8 @@ pub fn run(host: &str) -> Result<(), String> {
         since: Instant::now(),
         rate: 0,
         trouble: None,
+        live: false,
+        dropped: None,
         ended: None,
     };
     let ran = event_loop.run_app(&mut app);
@@ -411,7 +603,8 @@ pub fn run(host: &str) -> Result<(), String> {
     app.let_go();
     stop.store(true, Ordering::SeqCst);
     drop(app.todo.take());
-    channel.join().ok();
+    // Wait for the channel to close properly, but not for ever: it may be in the middle of trying to reconnect.
+    channel_done.recv_timeout(Duration::from_secs(3)).ok();
     ran.map_err(|e| format!("the window failed: {e}"))?;
     match app.ended.take() {
         Some(why) => Err(why),

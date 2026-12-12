@@ -35,57 +35,84 @@ pub struct Seen {
     /// Every event on the live channel, keys and mouse alike: its kind and its body.
     pub all: Vec<(String, serde_json::Value)>,
     pub pictures_served: usize,
+    pub live_pictures_sent: usize,
+    pub sessions_opened: usize,
 }
 
 pub struct Fake {
     pub port: u16,
     pub fingerprint: String,
+    /// The certificate it presents to new connections.
+    pub identity: Arc<Mutex<Arc<rustls::ServerConfig>>>,
     pub seen: Arc<Mutex<Seen>>,
     pub token_good: Arc<AtomicBool>,
+    /// Whether this KVM has a live picture to give (`/streamer/stream`). When not, clients must ask for stills.
+    pub live: Arc<AtomicBool>,
+    /// Counts the times the test cut every open connection.
+    pub cuts: Arc<AtomicUsize>,
+    /// Whether new live channels are let in. When not, the KVM is "there but not ready", as after a restart.
+    pub letting_in: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
     pub thread: Option<JoinHandle<()>>,
 }
 
 impl Fake {
-    pub fn start(mode: Mode) -> Fake {
-        Fake::start_on(0, mode)
-    }
-
-    /// A new server with a NEW certificate, on the given port (0: any free one).
-    pub fn start_on(port: u16, mode: Mode) -> Fake {
+    /// A fresh certificate the server makes for itself, and its fingerprint.
+    fn new_identity() -> (Arc<rustls::ServerConfig>, String) {
         let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let cert = made.cert.der().clone();
         let fingerprint: String = Sha256::digest(cert.as_ref()).iter().map(|b| format!("{b:02x}")).collect();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = Arc::new(
-            rustls::ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .unwrap(),
-        );
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        (Arc::new(tls), fingerprint)
+    }
+
+    /// From now on something else answers at this address: another certificate, and a clean record.
+    /// (Same listener, so no other test can take the address in between.)
+    pub fn become_an_impostor(&mut self) {
+        let (tls, fingerprint) = Fake::new_identity();
+        *self.identity.lock().unwrap() = tls;
+        self.fingerprint = fingerprint;
+        *self.seen.lock().unwrap() = Seen::default();
+    }
+
+    pub fn start(mode: Mode) -> Fake {
+        let (tls, fingerprint) = Fake::new_identity();
+        let identity = Arc::new(Mutex::new(tls));
+        let identity2 = identity.clone();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (seen, token_good, stop) = (Arc::new(Mutex::new(Seen::default())), Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
-        let (seen2, good2, stop2) = (seen.clone(), token_good.clone(), stop.clone());
+        let (live, cuts, letting_in) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
+        let (seen2, good2, stop2, live2, cuts2, letting2) = (seen.clone(), token_good.clone(), stop.clone(), live.clone(), cuts.clone(), letting_in.clone());
         let thread = std::thread::spawn(move || {
             while !stop2.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         stream.set_nonblocking(false).unwrap();
                         seen2.lock().unwrap().connections += 1;
-                        let (tls, seen, good) = (tls.clone(), seen2.clone(), good2.clone());
-                        std::thread::spawn(move || serve(stream, tls, seen, good, mode));
+                        let (tls, seen, good) = (identity2.lock().unwrap().clone(), seen2.clone(), good2.clone());
+                        let lines = Lines { live: live2.clone(), cuts: cuts2.clone(), letting_in: letting2.clone() };
+                        std::thread::spawn(move || serve(stream, tls, seen, good, mode, lines));
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
         });
-        Fake { port, fingerprint, seen, token_good, stop, thread: Some(thread) }
+        Fake { port, fingerprint, identity, seen, token_good, live, cuts, letting_in, stop, thread: Some(thread) }
+    }
+
+    /// Cut every open connection, as a network drop would. New ones are welcome straight away.
+    pub fn cut_connections(&self) {
+        self.cuts.fetch_add(1, Ordering::SeqCst);
     }
 
     pub fn host(&self) -> String {
@@ -129,7 +156,14 @@ pub fn answer(stream: &mut impl Write, status: &str, body: &str) {
     stream.flush().ok();
 }
 
-pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<Seen>>, token_good: Arc<AtomicBool>, mode: Mode) {
+/// The switches a test can flip while connections are open.
+pub struct Lines {
+    live: Arc<AtomicBool>,
+    cuts: Arc<AtomicUsize>,
+    letting_in: Arc<AtomicBool>,
+}
+
+pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<Seen>>, token_good: Arc<AtomicBool>, mode: Mode, lines: Lines) {
     stream.set_read_timeout(Some(Duration::from_secs(20))).ok();
     let mut s = rustls::StreamOwned::new(rustls::ServerConnection::new(tls).unwrap(), stream);
     let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
@@ -179,13 +213,41 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", jpeg.len()).ok();
         s.write_all(&jpeg).ok();
         s.flush().ok();
+    } else if first.starts_with("GET /streamer/stream") {
+        if !signed_in {
+            return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
+        }
+        if !lines.live.load(Ordering::SeqCst) {
+            return answer(&mut s, "404 Not Found", r#"{"ok": false}"#);
+        }
+        // The shape uStreamer sends: one picture after another, each with its own few header lines.
+        write!(s, "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary=boundarydonotcross\r\nConnection: close\r\n\r\n").ok();
+        let (jpeg, cuts_at_start) = (picture(), lines.cuts.load(Ordering::SeqCst));
+        while token_good.load(Ordering::SeqCst) && lines.cuts.load(Ordering::SeqCst) == cuts_at_start {
+            let sent = write!(s, "--boundarydonotcross\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Timestamp: 0.0\r\n\r\n", jpeg.len())
+                .and_then(|_| s.write_all(&jpeg))
+                .and_then(|_| s.write_all(b"\r\n"))
+                .and_then(|_| s.flush());
+            if sent.is_err() {
+                break;
+            }
+            seen.lock().unwrap().live_pictures_sent += 1;
+            std::thread::sleep(Duration::from_millis(33));
+        }
     } else if first.starts_with("GET /api/ws") {
         if !signed_in {
             return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
         }
+        if !lines.letting_in.load(Ordering::SeqCst) {
+            return answer(&mut s, "503 Service Unavailable", r#"{"ok": false, "result": {"error": "UnavailableError"}}"#);
+        }
         let accept = tungstenite::handshake::derive_accept_key(header("sec-websocket-key").unwrap_or_default().as_bytes());
         write!(s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").ok();
         s.flush().ok();
+        // Look up from waiting every so often, to see whether the test has cut the connections.
+        s.sock.set_read_timeout(Some(Duration::from_millis(50))).ok();
+        let cuts_at_start = lines.cuts.load(Ordering::SeqCst);
+        seen.lock().unwrap().sessions_opened += 1;
         let mut ws = WebSocket::from_raw_socket(s, Role::Server, None);
         // Like the real server: some state first, then the "loop" event that says it is ready for events.
         ws.send(Message::Text(r#"{"event_type": "hid", "event": {"online": true}}"#.into())).ok();
@@ -204,6 +266,11 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                         event["event"]["key"].as_str().unwrap().to_string(),
                         event["event"]["state"].as_bool().unwrap(),
                     ));
+                }
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if lines.cuts.load(Ordering::SeqCst) != cuts_at_start {
+                        break; // cut: the connection just goes, with no goodbye
+                    }
                 }
                 Ok(Message::Close(_)) | Err(_) => break,
                 Ok(_) => {}

@@ -93,7 +93,7 @@ impl Window {
             window.id = xdo(&["search", "--all", "--pid", &pid, "--name", &title]).lines().next().unwrap_or("").to_string();
             !window.id.is_empty()
         });
-        wait_for("the first pictures", 15, || fake.seen.lock().unwrap().pictures_served >= 2 && window.title().contains("pictures a second"));
+        wait_for("the first pictures", 15, || window.title().contains("pictures a second"));
         window.take_keyboard();
         window
     }
@@ -139,6 +139,20 @@ impl Drop for Window {
     }
 }
 
+/// The window shows the stand-in's far screen: its four plain blocks, the right way up, in the right colours.
+fn assert_picture(window: &Window) {
+    let (x, y, w, h) = window.place();
+    assert!((w * 9 - h * 16).abs() <= 16, "the window should open 16 by 9, it is {w}x{h}");
+    let kept = format!("{}/window.png", env!("CARGO_TARGET_TMPDIR")); // what the window looked like, to look at after
+    let shot = python(QUARTERS, &[&x.to_string(), &y.to_string(), &w.to_string(), &h.to_string(), &kept]);
+    let seen: Vec<Vec<i32>> = shot.lines().map(|l| l.split(' ').map(|v| v.parse().unwrap()).collect()).collect();
+    assert_eq!(seen.len(), 4);
+    for (block, (got, want)) in seen.iter().zip(PICTURE_BLOCKS).enumerate() {
+        let off = got.iter().zip(want).map(|(g, w)| (g - w as i32).abs()).max().unwrap();
+        assert!(off <= 40, "block {block} of the picture is {got:?} on screen, the far screen shows {want:?}");
+    }
+}
+
 fn keys(fake: &Fake) -> Vec<(String, bool)> {
     fake.events()
 }
@@ -164,17 +178,11 @@ fn the_window_shows_the_picture_and_carries_keys_and_mouse_and_lets_go_when_it_l
     sign_in(&fake, &dir);
     let mut window = Window::open(&fake, &dir);
 
-    // The picture: four plain blocks, read back from the screen.
-    let (x, y, w, h) = window.place();
-    assert!((w * 9 - h * 16).abs() <= 16, "the window should open 16 by 9, it is {w}x{h}");
-    let kept = format!("{}/window.png", env!("CARGO_TARGET_TMPDIR")); // what the window looked like, to look at after
-    let shot = python(QUARTERS, &[&x.to_string(), &y.to_string(), &w.to_string(), &h.to_string(), &kept]);
-    let seen: Vec<Vec<i32>> = shot.lines().map(|l| l.split(' ').map(|v| v.parse().unwrap()).collect()).collect();
-    assert_eq!(seen.len(), 4);
-    for (block, (got, want)) in seen.iter().zip(PICTURE_BLOCKS).enumerate() {
-        let off = got.iter().zip(want).map(|(g, w)| (g - w as i32).abs()).max().unwrap();
-        assert!(off <= 40, "block {block} of the picture is {got:?} on screen, the far screen shows {want:?}");
-    }
+    // The picture comes live, and is the far screen's: four plain blocks, read back from this screen.
+    let (_, _, w, h) = window.place();
+    assert!(window.title().contains(", live"), "the picture should be the live one: {}", window.title());
+    assert_eq!(fake.seen.lock().unwrap().pictures_served, 0, "with a live picture, no stills should be asked for");
+    assert_picture(&window);
 
     // A plain key: down, then up.
     window.input(&["key", "a"]);
@@ -322,4 +330,56 @@ fn a_sign_in_that_ran_out_ends_the_window_with_a_plain_message() {
     let mut said = String::new();
     std::io::Read::read_to_string(window.child.stderr.as_mut().unwrap(), &mut said).unwrap();
     assert!(said.contains("the sign-in has run out") && said.contains("kvmdeck login"), "{said}");
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn a_kvm_with_no_live_picture_is_asked_for_stills_instead() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    fake.live.store(false, std::sync::atomic::Ordering::SeqCst);
+    sign_in(&fake, &dir);
+    let window = Window::open(&fake, &dir);
+    assert!(window.title().contains(", stills"), "with no live picture the title should say stills: {}", window.title());
+    wait_for("a few stills", 5, || fake.seen.lock().unwrap().pictures_served >= 3);
+    assert_eq!(fake.seen.lock().unwrap().live_pictures_sent, 0);
+    assert_picture(&window);
+    // and the keyboard works all the same
+    window.input(&["key", "a"]);
+    wait_for("KeyA down and up", 5, || keys(&fake) == vec![key("KeyA", true), key("KeyA", false)]);
+}
+
+#[test]
+#[ignore = "makes real key presses: run it with e2e/view-test.sh"]
+fn a_dropped_connection_comes_back_by_itself_and_nothing_stale_is_sent() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let window = Window::open(&fake, &dir);
+    window.input(&["key", "a"]);
+    window.input(&["keydown", "Shift_L"]);
+    wait_for("KeyA, then Shift down", 5, || keys(&fake) == vec![key("KeyA", true), key("KeyA", false), key("ShiftLeft", true)]);
+    let pictures_before = fake.seen.lock().unwrap().live_pictures_sent;
+
+    // The network drops: every connection goes, with no goodbye, and for a while the KVM lets nobody back in.
+    // Shift is still down here.
+    fake.letting_in.store(false, std::sync::atomic::Ordering::SeqCst);
+    fake.cut_connections();
+    wait_for("the window to say the connection is lost", 10, || window.title().contains("connection lost, trying again"));
+    // What is typed while there is no connection is gone. It must not turn up later.
+    window.input(&["key", "x"]);
+    std::thread::sleep(Duration::from_millis(300));
+    fake.letting_in.store(true, std::sync::atomic::Ordering::SeqCst);
+    wait_for("a new session", 10, || fake.seen.lock().unwrap().sessions_opened == 2);
+    wait_for("the window to say it is back", 10, || window.title().contains("go to the far computer"));
+    wait_for("the live picture to come back", 10, || fake.seen.lock().unwrap().live_pictures_sent > pictures_before + 5);
+
+    // The real server let go of Shift when the old session ended. Its release here is old news: not sent.
+    window.input(&["keyup", "Shift_L"]);
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(keys(&fake).len(), 3, "nothing from before or during the drop may be sent on the new session: {:?}", &keys(&fake)[3..]);
+
+    // And the new session carries keys as before.
+    window.input(&["key", "b"]);
+    wait_for("KeyB on the new session", 5, || keys(&fake).len() == 5);
+    assert_eq!(keys(&fake)[3..], [key("KeyB", true), key("KeyB", false)]);
+    assert_picture(&window);
 }

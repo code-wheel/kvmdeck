@@ -80,6 +80,20 @@ pub fn steps_for(text: &str) -> Result<Vec<Step>, String> {
     Ok(out)
 }
 
+/// Keys pressed together, written with + between them, like ControlLeft+AltLeft+Delete.
+/// They go down in the order written and come up in the reverse. One key alone is just a tap.
+pub fn chord(names: &str) -> Result<Vec<Step>, String> {
+    let mut keys: Vec<&'static str> = Vec::new();
+    for name in names.split('+') {
+        let key = known(name).ok_or(format!("{name:?} is not a key name the KVM knows (in {names:?})"))?;
+        if keys.contains(&key) {
+            return Err(format!("{key} is in {names:?} twice"));
+        }
+        keys.push(key);
+    }
+    Ok(keys.iter().map(|key| (*key, true)).chain(keys.iter().rev().map(|key| (*key, false))).collect())
+}
+
 /// A release for every key the server knows, and no press: lets go of any key that is stuck down.
 pub fn release_all() -> Vec<Step> {
     SERVER_KEYS.split(' ').map(|key| (key, false)).collect()
@@ -124,6 +138,18 @@ mod tests {
         for key in ["KeyW", "ControlLeft", "ShiftRight", "MetaLeft", "Space"] {
             assert!(steps.contains(&(key, false)), "{key} is not released");
         }
+    }
+
+    #[test]
+    fn keys_pressed_together_go_down_in_order_and_come_up_in_reverse() {
+        assert_eq!(
+            chord("ControlLeft+AltLeft+Delete").unwrap(),
+            vec![("ControlLeft", true), ("AltLeft", true), ("Delete", true), ("Delete", false), ("AltLeft", false), ("ControlLeft", false)]
+        );
+        assert_eq!(chord("Enter").unwrap(), vec![("Enter", true), ("Enter", false)], "one key alone is a tap");
+        assert!(chord("ControlLeft+Del").unwrap_err().contains("\"Del\""), "a name the KVM does not know is named");
+        assert!(chord("KeyA+KeyA").unwrap_err().contains("twice"));
+        assert!(chord("ControlLeft+").is_err(), "a + with nothing after it is not a key");
     }
 
     #[test]

@@ -117,22 +117,22 @@ fn a_token_that_went_bad_sends_nothing_and_says_to_sign_in_again() {
 
 #[test]
 fn a_changed_certificate_is_refused_before_anything_is_sent_even_the_password() {
-    let dir = settings();
-    let first = Fake::start(Mode::Normal);
-    let port = first.port;
-    sign_in(&first, &dir);
-    drop(first);
+    let (mut fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let remembered = fake.fingerprint.clone();
     // Something else now answers at the same address, with another certificate.
-    let other = Fake::start_on(port, Mode::Normal);
+    fake.become_an_impostor();
+    assert_ne!(fake.fingerprint, remembered);
     for (args, stdin) in
         [(vec!["type", "HOST", "a"], None), (vec!["check", "HOST"], None), (vec!["login", "HOST", "--password-stdin"], Some(format!("{PASSWORD}\n")))]
     {
-        let args: Vec<String> = args.iter().map(|a| a.replace("HOST", &other.host())).collect();
+        let args: Vec<String> = args.iter().map(|a| a.replace("HOST", &fake.host())).collect();
         let (code, said) = kvmdeck(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), stdin.as_deref());
         assert_eq!(code, 1, "{said}");
         assert!(said.contains("not the one remembered"), "{said}");
     }
-    let seen = other.seen.lock().unwrap();
+    let seen = fake.seen.lock().unwrap();
+    assert!(seen.connections >= 3, "it should have tried to connect each time");
     assert!(seen.logins.is_empty(), "the password was sent to a server with the wrong certificate");
     assert!(seen.events.is_empty());
 }
@@ -220,4 +220,29 @@ fn a_six_digit_code_typed_after_the_password_goes_along_with_it() {
     let (code, _) = kvmdeck(&dir, &["login", &fake.host(), "--password-stdin"], Some(&format!("{PASSWORD}123456\n")));
     assert_eq!(code, 1, "the stand-in has no code switched on, so this must be refused");
     assert_eq!(fake.seen.lock().unwrap().logins, vec![("admin".to_string(), format!("{PASSWORD}123456"))], "the code must reach the KVM unchanged");
+}
+
+#[test]
+fn keys_joined_with_plus_are_pressed_together() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["key", &fake.host(), "ControlLeft+AltLeft+Delete", "Enter"], None);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(
+        fake.events(),
+        pairs(&[
+            ("ControlLeft", true),
+            ("AltLeft", true),
+            ("Delete", true),
+            ("Delete", false),
+            ("AltLeft", false),
+            ("ControlLeft", false),
+            ("Enter", true),
+            ("Enter", false)
+        ])
+    );
+    let (code, said) = kvmdeck(&dir, &["key", &fake.host(), "ControlLeft+Nope"], None);
+    assert_eq!(code, 1);
+    assert!(said.contains("\"Nope\""), "{said}");
+    assert_eq!(fake.events().len(), 8, "a wrong name must stop it before anything is sent");
 }

@@ -4,8 +4,8 @@
 //! fingerprint the first time we sign in and refuse any other afterwards (trust on first use).
 
 use std::fs;
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -193,6 +193,25 @@ impl Kvm {
         self.keep(&format!("{}.token", self.host), token)
     }
 
+    /// The KVM's live picture: one JPEG after another over one long connection.
+    pub fn live_pictures(&self) -> Result<LivePictures, String> {
+        // Its own agent: no limit on how long the whole answer may take (it never ends), only on how long
+        // the KVM may stay silent.
+        let agent =
+            ureq::AgentBuilder::new().tls_config(self.tls.clone()).timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(10)).build();
+        let url = format!("https://{}/streamer/stream", self.host);
+        let reply = match agent.get(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
+            Ok(reply) => reply,
+            Err(ureq::Error::Status(401 | 403, _)) => return Err(format!("{SIGNED_OUT}. Run: kvmdeck login {}", self.host)),
+            Err(ureq::Error::Status(code, _)) => return Err(format!("the KVM answered {code} when asked for its live picture")),
+            Err(e) => return Err(format!("cannot reach {}: {e}", self.host)),
+        };
+        if !reply.content_type().starts_with("multipart/") {
+            return Err(format!("the KVM's live picture came as {:?}, not as a run of pictures", reply.content_type()));
+        }
+        Ok(LivePictures { from: BufReader::with_capacity(256 << 10, reply.into_reader()) })
+    }
+
     /// Connect without signing in and say which certificate the KVM presents.
     /// Fails if a different one is remembered: that is the point of remembering it.
     pub fn present_certificate(&self) -> Result<String, String> {
@@ -219,7 +238,8 @@ impl Kvm {
     pub fn channel(&self, picture: bool) -> Result<(Channel, String), String> {
         let token = self.token()?;
         let address = if self.host.contains(':') { self.host.clone() } else { format!("{}:443", self.host) };
-        let tcp = TcpStream::connect(&address).map_err(|e| format!("cannot reach {}: {e}", self.host))?;
+        let to = address.to_socket_addrs().ok().and_then(|mut found| found.next()).ok_or(format!("cannot find {}", self.host))?;
+        let tcp = TcpStream::connect_timeout(&to, Duration::from_secs(5)).map_err(|e| format!("cannot reach {}: {e}", self.host))?;
         tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
         tcp.set_nodelay(true).ok();
         let name = ServerName::try_from(self.host.split(':').next().unwrap_or(&self.host).to_string()).map_err(|e| e.to_string())?;
@@ -264,6 +284,53 @@ fn pause(time: Duration, stop: &AtomicBool) {
     }
 }
 
+/// A run of pictures from the KVM (motion JPEG): each comes with a few header lines that say how long it is.
+pub struct LivePictures {
+    from: BufReader<Box<dyn Read + Send + Sync>>,
+}
+
+impl LivePictures {
+    /// The next picture, as the JPEG the KVM sent. Waits for it.
+    pub fn next_picture(&mut self) -> Result<Vec<u8>, String> {
+        next_part(&mut self.from)
+    }
+}
+
+/// Read one part of a "multipart" answer: header lines, a blank line, then as many bytes as the headers said.
+fn next_part(from: &mut impl BufRead) -> Result<Vec<u8>, String> {
+    let mut length: Option<usize> = None;
+    let mut in_headers = false;
+    loop {
+        let mut line = String::new();
+        if from.read_line(&mut line).map_err(|e| format!("the live picture stopped: {e}"))? == 0 {
+            return Err("the KVM ended the live picture".into());
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            if in_headers {
+                break; // the blank line that ends the headers
+            }
+            continue; // the blank line after the picture before
+        }
+        if line.starts_with("--") {
+            continue; // the line that separates one picture from the next
+        }
+        in_headers = true;
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().ok();
+            }
+        }
+    }
+    let length = length.ok_or("the live picture does not say how long each picture is")?;
+    if length == 0 || length > 64 << 20 {
+        return Err(format!("the live picture claims a picture of {length} bytes"));
+    }
+    let mut picture = vec![0; length];
+    from.read_exact(&mut picture).map_err(|e| format!("the live picture stopped part-way: {e}"))?;
+    Ok(picture)
+}
+
 /// Make reads on the channel give up after a few milliseconds, so one thread can both send and listen.
 pub fn quick_reads(socket: &mut Channel) {
     socket.get_mut().sock.set_read_timeout(Some(Duration::from_millis(4))).ok();
@@ -304,6 +371,25 @@ mod tests {
         let f: Fingerprint = Sha256::digest(b"some certificate").into();
         assert_eq!(unhex(&hex(&f)), Some(f));
         assert_eq!(unhex(&format!("{}\n", hex(&f))), Some(f));
+    }
+
+    #[test]
+    fn pictures_are_cut_out_of_the_live_run_by_their_stated_length() {
+        // The shape uStreamer sends: a separator line, header lines, a blank line, the bytes, a line end.
+        let mut run: &[u8] = b"--boundarydonotcross\r\nContent-Type: image/jpeg\r\nContent-Length: 5\r\nX-Timestamp: 1.5\r\n\r\nAB\r\nC\r\n--boundarydonotcross\r\ncontent-length: 3\r\n\r\nxyz\r\n--boundarydonotcross\r\n";
+        assert_eq!(next_part(&mut run).unwrap(), b"AB\r\nC", "bytes that look like line ends belong to the picture");
+        assert_eq!(next_part(&mut run).unwrap(), b"xyz", "the header's name may be written small");
+        assert!(next_part(&mut run).unwrap_err().contains("ended"), "when the run ends, say so");
+    }
+
+    #[test]
+    fn a_live_run_that_cannot_be_trusted_is_refused() {
+        let mut no_length: &[u8] = b"--b\r\nContent-Type: image/jpeg\r\n\r\nABC";
+        assert!(next_part(&mut no_length).unwrap_err().contains("how long"));
+        let mut too_long: &[u8] = b"--b\r\nContent-Length: 99999999999\r\n\r\nABC";
+        assert!(next_part(&mut too_long).is_err());
+        let mut cut_short: &[u8] = b"--b\r\nContent-Length: 10\r\n\r\nABC";
+        assert!(next_part(&mut cut_short).unwrap_err().contains("part-way"));
     }
 
     #[test]

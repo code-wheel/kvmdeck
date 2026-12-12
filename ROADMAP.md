@@ -58,17 +58,19 @@ data on that: it counts keys never let go.
 
 ## Tests
 
-- `cargo test`: 18 unit tests, and 12 end-to-end tests that run the real program against a stand-in KVM
+- `cargo test`: 21 unit tests, and 15 end-to-end tests that run the real program against a stand-in KVM
   server on the same machine over real TLS, HTTP and WebSocket (`tests/e2e.rs`). No device needed.
 - `e2e/view-test.sh`: the window, end to end, on a private hidden screen (Xvfb). Real key presses, mouse
   moves and clicks go into the real window; the stand-in writes down what reaches it; a screenshot checks
-  the picture. Covers: a plain key, a held key (one press, not many), Shift around a key, the mouse at the
-  middle, the corners and an off-centre point, a click, the wheel, keys and buttons let go when another
-  window takes the keyboard, a key already down when the keyboard comes back, closing with a key held,
-  a stop from outside, and a sign-in that ran out.
-- **Do the tests catch real faults?** We put 23 deliberate faults into the client one at a time (12 in the
-  command-line part, 11 in the window). Each made a test fail. Two of the window faults slipped through at
-  first; the tests were tightened until they did not.
+  the picture. Five tests. They cover: the live picture, and stills when a KVM has no live picture; a plain
+  key, a held key (one press, not many), Shift around a key; the mouse at the middle, the corners and
+  off-centre points, a click, the wheel; keys and buttons let go when another window takes the keyboard;
+  a key already down when the keyboard comes back; closing with a key held; a stop from outside; a sign-in
+  that ran out; and a dropped connection that comes back, with nothing typed before or during the drop
+  turning up after it.
+- **Do the tests catch real faults?** We put 31 deliberate faults into the client one at a time (12 in the
+  command-line part, 19 in the window and its picture and connection code). Each made a test fail. A few
+  slipped through at first; the tests were tightened until they did not.
 - `e2e/judge.sh`: on the computer the KVM controls, says what the KVM's keyboard really typed, character
   by character, and which keys were never let go. `e2e/judge-test.sh` tests it with generated keys: 12 cases.
 - `e2e/live.sh HOST`: the live suite with no hands. kvmdeck types through the real KVM and the judge counts.
@@ -78,22 +80,27 @@ data on that: it counts keys never let go.
 ## Stages
 
 1. **Keys in, no browser.** *Built. Sign-in works on a real Comet; the live suite has not been run yet.*
-   `login`, `cert`, `check`, `type`, `key`, `release`. Checked against a real Comet without signing in: the
-   fingerprint we see equals openssl's; a wrong remembered certificate is refused; a bad token is turned
-   away on both the check and the live channel; nothing is sent before a sign-in.
+   `login`, `cert`, `check`, `type`, `key` (one key, or several pressed together), `release`. Checked
+   against a real Comet without signing in: the fingerprint we see equals openssl's; a wrong remembered
+   certificate is refused; a bad token is turned away on both the check and the live channel; nothing is
+   sent before a sign-in.
 2. **The window.** *Built against the stand-in server. First run on a real Comet, from a Linux desktop: it
-   worked (sign-in, picture, keyboard, mouse). No measurements yet.*
+   worked (sign-in, picture from stills, keyboard, mouse). No measurements yet.*
    `kvmdeck view HOST`: the far screen's picture, with keyboard and mouse going to the far computer while
    the window has the keyboard. One long-lived session. Every key and button that is down is let go when
    the window loses the keyboard, closes, or is stopped. Keys are sent by position. A key already down
    when the window gets the keyboard is not passed on.
-   The picture is `/api/streamer/snapshot` asked for again and again: simple, and the same on every KVM of
-   this family, but only as fast as the KVM hands stills out. **How fast that is on a real Comet is not
-   known yet.**
-3. **Live video.** Motion JPEG or H.264, whichever the real device offers. Needs a look at a signed-in Comet.
-4. **Later.** Reconnect after a dropped connection, a way to send the keys the desktop keeps (Alt+Tab,
-   Super), paste text, power buttons, two-step sign-in, more than one KVM, a real PiKVM to test against,
-   packaging, and tests that run on every push.
+3. **Live video.** *Motion JPEG is built against the stand-in server; not yet seen on a real Comet.*
+   The picture is the KVM's `/streamer/stream`, the run of JPEGs uStreamer sends. One thread only reads, so
+   pictures never pile up unread; the newest one is drawn and older ones are skipped. A KVM with no such
+   run (or one that never starts) is asked for `/api/streamer/snapshot` stills instead, and the title bar
+   says which is in use. Still to do: H.264, which is lighter on the network.
+4. **Staying connected.** *Built against the stand-in server.* When the live channel drops, the window stays,
+   says so in its title, and opens a new session by itself. What was held before the drop is forgotten
+   (the server lets go of it when a session ends) and what is typed during it is thrown away.
+5. **Later.** Taking the keys the desktop keeps (Alt+Tab, Super) inside the window, paste text, power
+   buttons, two-step sign-in, more than one KVM, a real PiKVM to test against, packaging, and tests that
+   run on every push.
 
 ## Known gaps
 
@@ -106,4 +113,5 @@ data on that: it counts keys never let go.
 - The window is tested on X11. On Wayland it should work the same but has not been tried.
 - The wheel's direction on the far computer is taken from the server's code and has not been checked on a
   real device. A wheel click made by a test tool arrives as two steps; a real wheel should arrive as one.
-- If the connection drops, the window closes with a message. It does not reconnect yet.
+- Keys the desktop keeps for itself (Alt+Tab, Super) cannot be typed into the window. From a terminal:
+  `kvmdeck key HOST AltLeft+Tab`.

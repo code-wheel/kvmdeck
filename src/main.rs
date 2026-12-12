@@ -16,7 +16,8 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
   kvmdeck check HOST            is the sign-in still good
   kvmdeck view HOST             open a window on the far computer: its picture, your keyboard and mouse
   kvmdeck type HOST TEXT        type TEXT on the far computer, key by key (TEXT of - reads it from standard input)
-  kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2, ControlLeft ...)
+  kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2 ...); join names with +
+                                to press them together (ControlLeft+AltLeft+Delete, AltLeft+Tab, MetaLeft)
   kvmdeck release HOST          let go of every key on the far computer (for a key that is stuck down)
 
   --hold MS           how long each key stays down (default 40)
@@ -113,8 +114,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
         ["key", host, names @ ..] if !names.is_empty() => {
             let mut steps = Vec::new();
             for name in names {
-                let key = keys::known(name).ok_or(format!("{name} is not a key name the KVM knows"))?;
-                steps.extend([(key, true), (key, false)]);
+                steps.extend(keys::chord(name)?);
             }
             send(host, &steps, hold, gap)
         }
