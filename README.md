@@ -12,7 +12,8 @@ you get a web page. kvmdeck is a small native program that talks to the KVM's ow
 - **The picture is a string of still pictures for now,** fetched one after another. Live video comes later.
   See [ROADMAP.md](ROADMAP.md).
 - **How far it is proven:** the tests run the real program, window included, against a stand-in KVM server.
-  The first full run against a real Comet is still to come. Expect rough edges.
+  On a real Comet, sign-in and the window have worked from one Linux desktop (December 2026). Nothing has
+  been measured there yet. Expect rough edges.
 - **PiKVM:** the Comet's server is a fork of PiKVM's, and kvmdeck uses the interface PiKVM documents, so
   it should work there too. Nobody has tried it yet.
 

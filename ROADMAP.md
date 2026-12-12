@@ -77,11 +77,12 @@ data on that: it counts keys never let go.
 
 ## Stages
 
-1. **Keys in, no browser.** *Built; the first run on a real Comet is pending.*
+1. **Keys in, no browser.** *Built. Sign-in works on a real Comet; the live suite has not been run yet.*
    `login`, `cert`, `check`, `type`, `key`, `release`. Checked against a real Comet without signing in: the
    fingerprint we see equals openssl's; a wrong remembered certificate is refused; a bad token is turned
    away on both the check and the live channel; nothing is sent before a sign-in.
-2. **The window.** *Built against the stand-in server; not yet run on a real Comet.*
+2. **The window.** *Built against the stand-in server. First run on a real Comet, from a Linux desktop: it
+   worked (sign-in, picture, keyboard, mouse). No measurements yet.*
    `kvmdeck view HOST`: the far screen's picture, with keyboard and mouse going to the far computer while
    the window has the keyboard. One long-lived session. Every key and button that is down is let go when
    the window loses the keyboard, closes, or is stopped. Keys are sent by position. A key already down
