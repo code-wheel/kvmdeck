@@ -4,7 +4,7 @@
 //! fingerprint the first time we sign in and refuse any other afterwards (trust on first use).
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
@@ -21,6 +21,9 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, WebSocket};
 
 use crate::keys::{message, Step};
+
+/// How every "you are no longer signed in" message begins.
+pub const SIGNED_OUT: &str = "the sign-in has run out";
 
 type Fingerprint = [u8; 32];
 pub type Channel = WebSocket<StreamOwned<ClientConnection, TcpStream>>;
@@ -83,6 +86,7 @@ pub struct Kvm {
     dir: PathBuf,
     verifier: Arc<Pinned>,
     tls: Arc<ClientConfig>,
+    agent: ureq::Agent,
 }
 
 impl Kvm {
@@ -108,7 +112,10 @@ impl Kvm {
             .dangerous()
             .with_custom_certificate_verifier(verifier.clone())
             .with_no_client_auth();
-        Ok(Kvm { host: host.to_string(), dir, verifier, tls: Arc::new(tls) })
+        let tls = Arc::new(tls);
+        // One agent for the life of the program, so requests share a connection and its handshake.
+        let agent = ureq::AgentBuilder::new().tls_config(tls.clone()).timeout(Duration::from_secs(10)).build();
+        Ok(Kvm { host: host.to_string(), dir, verifier, tls, agent })
     }
 
     pub fn knows_certificate(&self) -> bool {
@@ -143,8 +150,23 @@ impl Kvm {
         Ok(text.trim().to_string())
     }
 
-    fn agent(&self) -> ureq::Agent {
-        ureq::AgentBuilder::new().tls_config(self.tls.clone()).timeout(Duration::from_secs(10)).build()
+    fn agent(&self) -> &ureq::Agent {
+        &self.agent
+    }
+
+    /// One still picture of the far screen, as the JPEG the KVM hands out.
+    pub fn snapshot(&self) -> Result<Vec<u8>, String> {
+        let url = format!("https://{}/api/streamer/snapshot", self.host);
+        let reply = match self.agent().get(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
+            Ok(reply) => reply,
+            Err(ureq::Error::Status(401 | 403, _)) => return Err(format!("{SIGNED_OUT}. Run: kvmdeck login {}", self.host)),
+            Err(ureq::Error::Status(503, _)) => return Err("the KVM has no picture right now".into()),
+            Err(ureq::Error::Status(code, _)) => return Err(format!("the KVM answered {code} when asked for a picture")),
+            Err(e) => return Err(format!("cannot reach {}: {e}", self.host)),
+        };
+        let mut bytes = Vec::new();
+        reply.into_reader().take(64 << 20).read_to_end(&mut bytes).map_err(|e| format!("the picture did not arrive whole: {e}"))?;
+        Ok(bytes)
     }
 
     /// Sign in. The password goes to the KVM and nowhere else; we keep the session token it gives back.
@@ -188,8 +210,9 @@ impl Kvm {
     }
 
     /// Open the live channel and wait until the server says it is ready for events.
+    /// `picture`: ask the KVM to keep its picture running for as long as this channel is open.
     /// Returns the channel and the server's version as it states it.
-    pub fn channel(&self) -> Result<(Channel, String), String> {
+    pub fn channel(&self, picture: bool) -> Result<(Channel, String), String> {
         let token = self.token()?;
         let address = if self.host.contains(':') { self.host.clone() } else { format!("{}:443", self.host) };
         let tcp = TcpStream::connect(&address).map_err(|e| format!("cannot reach {}: {e}", self.host))?;
@@ -197,11 +220,11 @@ impl Kvm {
         tcp.set_nodelay(true).ok();
         let name = ServerName::try_from(self.host.split(':').next().unwrap_or(&self.host).to_string()).map_err(|e| e.to_string())?;
         let session = ClientConnection::new(self.tls.clone(), name).map_err(|e| e.to_string())?;
-        let mut request = format!("wss://{}/api/ws?stream=0", self.host).into_client_request().map_err(|e| e.to_string())?;
+        let mut request = format!("wss://{}/api/ws?stream={}", self.host, picture as u8).into_client_request().map_err(|e| e.to_string())?;
         request.headers_mut().insert("Cookie", format!("auth_token={token}").parse().map_err(|_| "the kept token is not usable: sign in again")?);
         let (mut socket, _) = tungstenite::client(request, StreamOwned::new(session, tcp)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) if matches!(r.status().as_u16(), 401 | 403) => {
-                format!("the sign-in has run out. Run: kvmdeck login {}", self.host)
+                format!("{SIGNED_OUT}. Run: kvmdeck login {}", self.host)
             }
             other => format!("cannot open the live channel: {other}"),
         })?;
@@ -223,7 +246,7 @@ impl Kvm {
 
 /// The server wipes its waiting key events whenever a session closes, so we wait this long after the last
 /// one before closing ours. (Read in the server's code: its clear on session open and close.)
-const LINGER: Duration = Duration::from_millis(150);
+pub const LINGER: Duration = Duration::from_millis(150);
 
 /// Sleep, but wake early when asked to stop.
 fn pause(time: Duration, stop: &AtomicBool) {
@@ -235,6 +258,11 @@ fn pause(time: Duration, stop: &AtomicBool) {
         }
         std::thread::sleep(left.min(Duration::from_millis(10)));
     }
+}
+
+/// Make reads on the channel give up after a few milliseconds, so one thread can both send and listen.
+pub fn quick_reads(socket: &mut Channel) {
+    socket.get_mut().sock.set_read_timeout(Some(Duration::from_millis(4))).ok();
 }
 
 /// Send steps down the channel: each key is held for `hold`, with `gap` before the next one.

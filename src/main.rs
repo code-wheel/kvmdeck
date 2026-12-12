@@ -1,7 +1,9 @@
-//! kvmdeck: a native client for PiKVM-style remote KVMs. This first piece signs in and sends keys.
+//! kvmdeck: a native client for PiKVM-style remote KVMs. It signs in, sends keys, and opens a window on the far computer.
 
 mod conn;
+mod input;
 mod keys;
+mod view;
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,6 +14,7 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
   kvmdeck login HOST [USER]     sign in (asks for the password; keeps a session token, never the password)
   kvmdeck cert HOST             show the certificate the KVM presents, and whether it is the remembered one
   kvmdeck check HOST            is the sign-in still good
+  kvmdeck view HOST             open a window on the far computer: its picture, your keyboard and mouse
   kvmdeck type HOST TEXT        type TEXT on the far computer, key by key (TEXT of - reads it from standard input)
   kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2, ControlLeft ...)
   kvmdeck release HOST          let go of every key on the far computer (for a key that is stuck down)
@@ -24,7 +27,7 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
 Stopping it part-way (Ctrl+C) lets go of every key it was holding before it exits.";
 
 /// Set by Ctrl+C or a request to end: finish cleanly, leaving no key down.
-static STOP: AtomicBool = AtomicBool::new(false);
+pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -102,6 +105,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             send(host, &keys::steps_for(text)?, hold, gap)
         }
         ["type", host, text] => send(host, &keys::steps_for(text)?, hold, gap),
+        ["view", host] => view::run(host),
         ["release", host] => send(host, &keys::release_all(), hold, Duration::from_millis(2)),
         ["key", host, names @ ..] if !names.is_empty() => {
             let mut steps = Vec::new();
@@ -142,7 +146,7 @@ fn send(host: &str, steps: &[keys::Step], hold: Duration, gap: Duration) -> Resu
     if !kvm.knows_certificate() {
         return Err(format!("{host} is not known yet. Run: kvmdeck login {host}"));
     }
-    let (mut channel, version) = kvm.channel()?;
+    let (mut channel, version) = kvm.channel(false)?;
     let sent = conn::send_steps(&mut channel, steps, hold, gap, &STOP)?;
     channel.close(None).ok();
     channel.flush().ok();

@@ -7,10 +7,12 @@ you get a web page. kvmdeck is a small native program that talks to the KVM's ow
 
 ## Status: early
 
-- **Works today:** sign in, type text, tap keys by name, let go of stuck keys.
-- **Next:** a window with the picture, keyboard and mouse. See [ROADMAP.md](ROADMAP.md).
-- **How far it is proven:** the tests run the real program against a stand-in KVM server. The first full
-  run against a real Comet is still to come. Expect rough edges.
+- **Works today:** sign in; a window with the far screen's picture and your keyboard and mouse; type text;
+  tap keys by name; let go of stuck keys.
+- **The picture is a string of still pictures for now,** fetched one after another. Live video comes later.
+  See [ROADMAP.md](ROADMAP.md).
+- **How far it is proven:** the tests run the real program, window included, against a stand-in KVM server.
+  The first full run against a real Comet is still to come. Expect rough edges.
 - **PiKVM:** the Comet's server is a fork of PiKVM's, and kvmdeck uses the interface PiKVM documents, so
   it should work there too. Nobody has tried it yet.
 
@@ -28,6 +30,7 @@ Or build it yourself: see Build below.
 
 ```
 kvmdeck login HOST          # asks for the KVM's password, once
+kvmdeck view HOST           # a window on the far computer: its picture, your keyboard and mouse
 kvmdeck type HOST "hello"   # types on the far computer
 kvmdeck key HOST Enter      # taps keys by name
 kvmdeck release HOST        # lets go of every key (for a key stuck down)
@@ -41,7 +44,10 @@ kvmdeck --help
 - **Your password is never kept.** Sign-in keeps a session token in `~/.config/kvmdeck/`, readable by you only.
 - **The KVM's certificate is remembered at the first sign-in.** If another one shows up later, kvmdeck stops
   before it sends a password or a key.
-- **No key is left down.** Stop it part-way with Ctrl+C and it lets go of what it holds first.
+- **No key is left down.** Stop it part-way with Ctrl+C and it lets go of what it holds first. The window
+  does the same when it closes or when another window takes the keyboard.
+- **In the window, keys go to the far computer by position,** so the far computer's own layout applies. Keys
+  your desktop takes for itself (Alt+Tab, the Super key) do not reach it.
 - **US layout.** A character it cannot type stops the whole text, so nothing goes missing quietly.
 
 ## Build
@@ -56,6 +62,7 @@ Needs Rust and nothing else: no system libraries.
 
 ```
 cargo test                   # unit tests, and end-to-end tests against a stand-in KVM on this machine
+bash e2e/view-test.sh        # tests the window on a private, hidden screen (needs xvfb, xdotool, python3-pil)
 bash e2e/judge-test.sh       # tests the judge (needs an X11 desktop; covers the screen for a minute)
 bash e2e/live.sh HOST        # the live suite, run on the computer the KVM controls, after a sign-in
 ```

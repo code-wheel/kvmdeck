@@ -58,9 +58,17 @@ data on that: it counts keys never let go.
 
 ## Tests
 
-- `cargo test`: 11 unit tests, and 12 end-to-end tests that run the real program against a stand-in KVM
+- `cargo test`: 18 unit tests, and 12 end-to-end tests that run the real program against a stand-in KVM
   server on the same machine over real TLS, HTTP and WebSocket (`tests/e2e.rs`). No device needed.
-  We put twelve deliberate faults into the client one at a time; each made a test fail.
+- `e2e/view-test.sh`: the window, end to end, on a private hidden screen (Xvfb). Real key presses, mouse
+  moves and clicks go into the real window; the stand-in writes down what reaches it; a screenshot checks
+  the picture. Covers: a plain key, a held key (one press, not many), Shift around a key, the mouse at the
+  middle, the corners and an off-centre point, a click, the wheel, keys and buttons let go when another
+  window takes the keyboard, a key already down when the keyboard comes back, closing with a key held,
+  a stop from outside, and a sign-in that ran out.
+- **Do the tests catch real faults?** We put 23 deliberate faults into the client one at a time (12 in the
+  command-line part, 11 in the window). Each made a test fail. Two of the window faults slipped through at
+  first; the tests were tightened until they did not.
 - `e2e/judge.sh`: on the computer the KVM controls, says what the KVM's keyboard really typed, character
   by character, and which keys were never let go. `e2e/judge-test.sh` tests it with generated keys: 12 cases.
 - `e2e/live.sh HOST`: the live suite with no hands. kvmdeck types through the real KVM and the judge counts.
@@ -73,12 +81,18 @@ data on that: it counts keys never let go.
    `login`, `cert`, `check`, `type`, `key`, `release`. Checked against a real Comet without signing in: the
    fingerprint we see equals openssl's; a wrong remembered certificate is refused; a bad token is turned
    away on both the check and the live channel; nothing is sent before a sign-in.
-2. **Picture out.** The `/streamer/stream` picture (motion JPEG) in a window. Pure-Rust decode and window.
-3. **The real client.** Keyboard and mouse taken in that window. Every key that is down is let go when the
-   window loses the keyboard, modifiers included. Physical keys are sent by position, not by character.
-   One long-lived session, so the server's wipe on open and close does not bite.
-4. **Later.** H.264 picture, paste text, power buttons, two-step sign-in, more than one KVM, a real PiKVM
-   to test against, packaging, and tests that run on every push.
+2. **The window.** *Built against the stand-in server; not yet run on a real Comet.*
+   `kvmdeck view HOST`: the far screen's picture, with keyboard and mouse going to the far computer while
+   the window has the keyboard. One long-lived session. Every key and button that is down is let go when
+   the window loses the keyboard, closes, or is stopped. Keys are sent by position. A key already down
+   when the window gets the keyboard is not passed on.
+   The picture is `/api/streamer/snapshot` asked for again and again: simple, and the same on every KVM of
+   this family, but only as fast as the KVM hands stills out. **How fast that is on a real Comet is not
+   known yet.**
+3. **Live video.** Motion JPEG or H.264, whichever the real device offers. Needs a look at a signed-in Comet.
+4. **Later.** Reconnect after a dropped connection, a way to send the keys the desktop keeps (Alt+Tab,
+   Super), paste text, power buttons, two-step sign-in, more than one KVM, a real PiKVM to test against,
+   packaging, and tests that run on every push.
 
 ## Known gaps
 
@@ -87,4 +101,8 @@ data on that: it counts keys never let go.
 - rustls marks its `ring` provider deprecated (no post-quantum key exchange). We allow that warning on one
   line. Move to the newer provider later.
 - Two-step sign-in is refused with a message, not handled.
-- US layout only.
+- `type` knows the US layout only. (The window sends keys by position, so it does not care.)
+- The window is tested on X11. On Wayland it should work the same but has not been tried.
+- The wheel's direction on the far computer is taken from the server's code and has not been checked on a
+  real device. A wheel click made by a test tool arrives as two steps; a real wheel should arrive as one.
+- If the connection drops, the window closes with a message. It does not reconnect yet.

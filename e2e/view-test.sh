@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# The window's end-to-end tests, on a private hidden screen (Xvfb): the real `kvmdeck view`, real key
+# presses and mouse clicks, a stand-in KVM. Nothing shows on your desktop and nothing is typed into it.
+#   bash e2e/view-test.sh
+set -u
+cd "$(dirname "$0")/.."
+for tool in xvfb-run xdotool xwininfo python3 zenity; do
+  command -v "$tool" >/dev/null || { echo "view-test: needs $tool"; exit 1; }
+done
+python3 -c "from PIL import ImageGrab" 2>/dev/null || { echo "view-test: needs python3 with PIL (python3-pil)"; exit 1; }
+cargo build --release || exit 1
+# its own screen, and no way back to yours: the tests refuse to run without KVMDECK_PRIVATE_SCREEN
+env -u WAYLAND_DISPLAY KVMDECK_PRIVATE_SCREEN=1 xvfb-run -a -s "-screen 0 1600x900x24" \
+  cargo test --release --test view -- --ignored --test-threads 1

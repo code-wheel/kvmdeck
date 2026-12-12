@@ -1,0 +1,325 @@
+//! The window, end to end, with no device: the real `kvmdeck view` against the stand-in KVM.
+//! Real key presses, mouse moves and clicks are made with xdotool; the stand-in writes down what reaches it;
+//! a screenshot checks the picture.
+//!
+//! It makes real input, so it must never run on a desktop someone is using. `e2e/view-test.sh` runs it on a
+//! private, hidden screen (Xvfb), and it refuses to start anywhere else:
+//!
+//!     bash e2e/view-test.sh
+
+mod common;
+
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use common::*;
+
+fn xdo(args: &[&str]) -> String {
+    let out = Command::new("xdotool").args(args).output().expect("xdotool is needed for this test");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn python(script: &str, args: &[&str]) -> String {
+    let out = Command::new("python3").arg("-c").arg(script).args(args).output().expect("python3 is needed for this test");
+    assert!(out.status.success(), "a helper script failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn wait_for(what: &str, seconds: u64, mut ready: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(seconds);
+    while !ready() {
+        assert!(Instant::now() < until, "waited {seconds} s for: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Ask a window to close, the way a desktop does when you click its close button.
+const ASK_TO_CLOSE: &str = r#"
+import ctypes, sys
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = ctypes.c_void_p
+x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+x.XInternAtom.restype = ctypes.c_ulong
+x.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+x.XFlush.argtypes = [ctypes.c_void_p]
+class Message(ctypes.Structure):
+    _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
+                ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong), ("format", ctypes.c_int), ("data", ctypes.c_long * 5)]
+class Event(ctypes.Union):
+    _fields_ = [("message", Message), ("pad", ctypes.c_long * 24)]
+display, window = x.XOpenDisplay(None), int(sys.argv[1])
+event = Event()
+event.message.type, event.message.window, event.message.format = 33, window, 32
+event.message.message_type = x.XInternAtom(display, b"WM_PROTOCOLS", 0)
+event.message.data[0] = x.XInternAtom(display, b"WM_DELETE_WINDOW", 0)
+x.XSendEvent(display, window, 0, 0, ctypes.byref(event))
+x.XFlush(display)
+"#;
+
+/// The colours at the middle of each quarter of a part of the screen. Keeps the screenshot too.
+const QUARTERS: &str = r#"
+import sys
+from PIL import ImageGrab
+x, y, w, h = map(int, sys.argv[1:5])
+picture = ImageGrab.grab(bbox=(x, y, x + w, y + h))
+picture.save(sys.argv[5])
+for px, py in ((w // 4, h // 4), (3 * w // 4, h // 4), (w // 4, 3 * h // 4), (3 * w // 4, 3 * h // 4)):
+    print(*picture.getpixel((px, py))[:3])
+"#;
+
+/// The window under test. When it goes, the program is stopped and held test keys are let go.
+struct Window {
+    child: Child,
+    id: String,
+}
+
+impl Window {
+    fn open(fake: &Fake, settings: &std::path::Path) -> Window {
+        assert!(
+            std::env::var("KVMDECK_PRIVATE_SCREEN").is_ok(),
+            "this test makes real key presses and mouse clicks: run it with `bash e2e/view-test.sh`, which gives it a private screen"
+        );
+        let child = Command::new(env!("CARGO_BIN_EXE_kvmdeck"))
+            .args(["view", &fake.host()])
+            .env("XDG_CONFIG_HOME", settings)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (pid, title) = (child.id().to_string(), format!("kvmdeck: {}", fake.host()));
+        let mut window = Window { child, id: String::new() };
+        wait_for("the window to open", 15, || {
+            // A desktop may make a frame window with the same title, so ask for the one our own program owns.
+            window.id = xdo(&["search", "--all", "--pid", &pid, "--name", &title]).lines().next().unwrap_or("").to_string();
+            !window.id.is_empty()
+        });
+        wait_for("the first pictures", 15, || fake.seen.lock().unwrap().pictures_served >= 2 && window.title().contains("pictures a second"));
+        window.take_keyboard();
+        window
+    }
+
+    fn title(&self) -> String {
+        xdo(&["getwindowname", &self.id])
+    }
+
+    fn take_keyboard(&self) {
+        xdo(&["windowfocus", "--sync", &self.id]);
+        wait_for("the window to get the keyboard", 5, || xdo(&["getwindowfocus"]) == self.id && self.title().contains("go to the far computer"));
+    }
+
+    /// Real input, but only while our own window has the keyboard.
+    fn input(&self, args: &[&str]) {
+        assert_eq!(xdo(&["getwindowfocus"]), self.id, "the test window lost the keyboard: stopping before typing anywhere else");
+        xdo(args);
+    }
+
+    /// Put the real mouse pointer at a place inside the window.
+    fn point(&self, x: i32, y: i32) {
+        self.input(&["mousemove", "--window", &self.id, &x.to_string(), &y.to_string()]);
+    }
+
+    /// Left, top, width, height of the window's inside, on the screen.
+    fn place(&self) -> (i32, i32, i32, i32) {
+        let out = Command::new("xwininfo").args(["-id", &self.id]).output().expect("xwininfo is needed for this test");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let value = |name: &str| text.lines().find_map(|l| l.trim().strip_prefix(name)).and_then(|v| v.trim().parse::<i32>().ok()).unwrap();
+        (value("Absolute upper-left X:"), value("Absolute upper-left Y:"), value("Width:"), value("Height:"))
+    }
+
+    fn ended(&mut self) -> Option<i32> {
+        self.child.try_wait().unwrap().map(|status| status.code().unwrap_or(-1))
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        xdo(&["keyup", "Shift_L", "keyup", "a"]);
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+fn keys(fake: &Fake) -> Vec<(String, bool)> {
+    fake.events()
+}
+
+fn kinds(fake: &Fake, kind: &str) -> Vec<serde_json::Value> {
+    fake.seen.lock().unwrap().all.iter().filter(|(k, _)| k == kind).map(|(_, body)| body.clone()).collect()
+}
+
+fn key(name: &str, down: bool) -> (String, bool) {
+    (name.to_string(), down)
+}
+
+fn last_move(fake: &Fake) -> (i64, i64) {
+    let moves = kinds(fake, "mouse_move");
+    let last = moves.last().expect("no mouse move reached the far computer");
+    (last["to"]["x"].as_i64().unwrap(), last["to"]["y"].as_i64().unwrap())
+}
+
+#[test]
+#[ignore = "makes real key presses and mouse clicks: run it with e2e/view-test.sh"]
+fn the_window_shows_the_picture_and_carries_keys_and_mouse_and_lets_go_when_it_loses_the_keyboard() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let mut window = Window::open(&fake, &dir);
+
+    // The picture: four plain blocks, read back from the screen.
+    let (x, y, w, h) = window.place();
+    assert!((w * 9 - h * 16).abs() <= 16, "the window should open 16 by 9, it is {w}x{h}");
+    let kept = format!("{}/window.png", env!("CARGO_TARGET_TMPDIR")); // what the window looked like, to look at after
+    let shot = python(QUARTERS, &[&x.to_string(), &y.to_string(), &w.to_string(), &h.to_string(), &kept]);
+    let seen: Vec<Vec<i32>> = shot.lines().map(|l| l.split(' ').map(|v| v.parse().unwrap()).collect()).collect();
+    assert_eq!(seen.len(), 4);
+    for (block, (got, want)) in seen.iter().zip(PICTURE_BLOCKS).enumerate() {
+        let off = got.iter().zip(want).map(|(g, w)| (g - w as i32).abs()).max().unwrap();
+        assert!(off <= 40, "block {block} of the picture is {got:?} on screen, the far screen shows {want:?}");
+    }
+
+    // A plain key: down, then up.
+    window.input(&["key", "a"]);
+    wait_for("KeyA down and up", 5, || keys(&fake) == vec![key("KeyA", true), key("KeyA", false)]);
+
+    // A key held long enough for the keyboard to repeat it: still one press and one release.
+    window.input(&["keydown", "a"]);
+    std::thread::sleep(Duration::from_millis(900));
+    window.input(&["keyup", "a"]);
+    wait_for("the held key to come up", 5, || keys(&fake).len() >= 4);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(keys(&fake)[2..], [key("KeyA", true), key("KeyA", false)], "a held key must be one press, not many");
+
+    // Shift held around another key: sent by position, in the order pressed.
+    window.input(&["keydown", "Shift_L", "key", "1", "keyup", "Shift_L"]);
+    wait_for("Shift and 1", 5, || keys(&fake).len() >= 8);
+    assert_eq!(keys(&fake)[4..], [key("ShiftLeft", true), key("Digit1", true), key("Digit1", false), key("ShiftLeft", false)]);
+
+    // The mouse: the middle of the window is the middle of the far screen, the corner is the corner.
+    // (One dot of this window is about 51 steps across and 91 down.)
+    window.point(w / 2, h / 2);
+    wait_for("a mouse move to the middle", 5, || !kinds(&fake, "mouse_move").is_empty() && last_move(&fake).0.abs() < 200 && last_move(&fake).1.abs() < 200);
+    window.point(0, 0);
+    wait_for("a mouse move to the top left corner", 5, || last_move(&fake) == (-32768, -32768));
+    window.point(w - 1, h - 1);
+    wait_for("a mouse move to the bottom right corner", 5, || last_move(&fake) == (32767, 32767));
+
+    window.point(w / 4, 3 * h / 4);
+    wait_for("a mouse move to a quarter across and three quarters down", 5, || {
+        (last_move(&fake).0 + 16384).abs() < 200 && (last_move(&fake).1 - 16384).abs() < 200
+    });
+
+    // A click, after moving: the far computer hears where, then down, then up.
+    window.point(3 * w / 4, 3 * h / 4);
+    window.input(&["click", "1"]);
+    wait_for("a left click", 5, || kinds(&fake, "mouse_button").len() >= 2);
+    assert_eq!(kinds(&fake, "mouse_button"), vec![serde_json::json!({"button": "left", "state": true}), serde_json::json!({"button": "left", "state": false})]);
+    let all = fake.seen.lock().unwrap().all.clone();
+    let press = all.iter().position(|(k, _)| k == "mouse_button").unwrap();
+    let (kind, at) = &all[press - 1];
+    assert_eq!(kind, "mouse_move", "the click must come right after the move that says where");
+    let (cx, cy) = (at["to"]["x"].as_i64().unwrap(), at["to"]["y"].as_i64().unwrap());
+    assert!((cx - 16384).abs() < 200 && (cy - 16384).abs() < 200, "the click landed at {cx},{cy}, not three quarters across and down (16384,16384)");
+
+    // The wheel: up, then down. A wheel click made by xdotool reaches the window as two steps (its press and
+    // its release); a real wheel is reported by its turning instead. So: the direction, and nothing stray.
+    window.input(&["click", "4"]);
+    window.input(&["click", "5"]);
+    std::thread::sleep(Duration::from_millis(600));
+    let up = serde_json::json!({"delta": {"x": 0, "y": 5}});
+    let down = serde_json::json!({"delta": {"x": 0, "y": -5}});
+    assert_eq!(kinds(&fake, "mouse_wheel"), [up.clone(), up, down.clone(), down], "wheel up must scroll up and wheel down must scroll down");
+
+    // Shift goes down, then another window takes the keyboard. Shift is still down here, and its release will
+    // never reach our window. The far computer must be told to let go anyway.
+    let before = keys(&fake).len();
+    window.input(&["keydown", "Shift_L"]);
+    wait_for("Shift down", 5, || keys(&fake).len() == before + 1);
+    let mut other =
+        Command::new("zenity").args(["--info", "--title=kvmdeck view test: another window", "--text=taking the keyboard for a moment"]).spawn().unwrap();
+    let mut other_id = String::new();
+    wait_for("the other window", 15, || {
+        other_id =
+            xdo(&["search", "--all", "--pid", &other.id().to_string(), "--name", "kvmdeck view test: another window"]).lines().next().unwrap_or("").to_string();
+        !other_id.is_empty()
+    });
+    xdo(&["windowfocus", "--sync", &other_id]);
+    wait_for("Shift to be let go on the far computer", 5, || keys(&fake).len() == before + 2);
+    assert_eq!(keys(&fake)[before..], [key("ShiftLeft", true), key("ShiftLeft", false)]);
+    assert!(window.title().contains("click here"), "the title should say the keyboard is elsewhere: {}", window.title());
+
+    // The window gets the keyboard back while Shift is still down here (think of the Alt in Alt+Tab).
+    // That is not a key press for the far computer, and neither is its release.
+    window.take_keyboard();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(keys(&fake).len(), before + 2, "a key already down when the window gets the keyboard must not be pressed on the far computer");
+    window.input(&["keyup", "Shift_L"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(keys(&fake).len(), before + 2, "its release must not be sent either");
+
+    // The same for a mouse button: held on the picture when the keyboard goes elsewhere, it is let go on the
+    // far computer at once, and the real release later is not sent a second time.
+    let buttons = kinds(&fake, "mouse_button").len();
+    window.point(w / 2, h / 2);
+    window.input(&["mousedown", "1"]);
+    wait_for("the left button to go down", 5, || kinds(&fake, "mouse_button").len() == buttons + 1);
+    xdo(&["windowfocus", "--sync", &other_id]);
+    wait_for("the left button to be let go on the far computer", 5, || kinds(&fake, "mouse_button").len() == buttons + 2);
+    assert_eq!(
+        kinds(&fake, "mouse_button")[buttons..],
+        [serde_json::json!({"button": "left", "state": true}), serde_json::json!({"button": "left", "state": false})]
+    );
+    xdo(&["mouseup", "1"]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(kinds(&fake, "mouse_button").len(), buttons + 2, "the late release of the button must not be sent a second time");
+    other.kill().ok();
+    other.wait().ok();
+
+    // Closing the window the ordinary way, with a key still held: the key is let go, the program ends
+    // cleanly, and the session closes.
+    window.take_keyboard();
+    window.input(&["keydown", "Shift_L"]);
+    wait_for("Shift down again", 5, || keys(&fake).len() == before + 3);
+    python(ASK_TO_CLOSE, &[&window.id]);
+    wait_for("the program to end", 10, || window.ended().is_some());
+    assert_eq!(window.ended(), Some(0));
+    xdo(&["keyup", "Shift_L"]);
+    wait_for("the session to close", 5, || fake.seen.lock().unwrap().session_closed_at.is_some());
+    assert_eq!(keys(&fake)[before + 2..], [key("ShiftLeft", true), key("ShiftLeft", false)], "Shift must be let go when the window closes");
+    let mut down: Vec<String> = Vec::new();
+    for (name, state) in keys(&fake) {
+        if state {
+            down.push(name);
+        } else {
+            down.retain(|k| *k != name);
+        }
+    }
+    assert!(down.is_empty(), "left down on the far computer: {down:?}");
+}
+
+#[test]
+#[ignore = "makes real key presses: run it with e2e/view-test.sh"]
+fn stopping_the_window_from_outside_lets_go_of_a_held_key() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let mut window = Window::open(&fake, &dir);
+    window.input(&["keydown", "Shift_L"]);
+    wait_for("Shift down", 5, || keys(&fake) == vec![key("ShiftLeft", true)]);
+    assert!(Command::new("kill").args(["-INT", &window.child.id().to_string()]).status().unwrap().success());
+    wait_for("the program to end", 10, || window.ended().is_some());
+    assert_eq!(window.ended(), Some(130));
+    assert_eq!(keys(&fake), vec![key("ShiftLeft", true), key("ShiftLeft", false)], "Shift must be let go before the program ends");
+    wait_for("the session to close", 5, || fake.seen.lock().unwrap().session_closed_at.is_some());
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn a_sign_in_that_ran_out_ends_the_window_with_a_plain_message() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let mut window = Window::open(&fake, &dir);
+    fake.token_good.store(false, std::sync::atomic::Ordering::SeqCst);
+    wait_for("the program to end", 10, || window.ended().is_some());
+    assert_eq!(window.ended(), Some(1));
+    let mut said = String::new();
+    std::io::Read::read_to_string(window.child.stderr.as_mut().unwrap(), &mut said).unwrap();
+    assert!(said.contains("the sign-in has run out") && said.contains("kvmdeck login"), "{said}");
+}
