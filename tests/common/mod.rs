@@ -261,6 +261,17 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", jpeg.len()).ok();
         s.write_all(&jpeg).ok();
         s.flush().ok();
+    } else if first.starts_with("GET /api/streamer ") {
+        if !signed_in {
+            return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
+        }
+        // What the real server says about its video: settings, and the video program (null while it is not running).
+        let running = !lines.own_pipeline.load(Ordering::SeqCst);
+        let state = serde_json::json!({ "ok": true, "result": {
+            "params": { "video_format": if lines.encoding_h264.load(Ordering::SeqCst) { 0 } else { 1 }, "desired_fps": 30, "h264_bitrate": 5000 },
+            "streamer": if running { serde_json::json!({ "source": { "online": true, "resolution": { "width": PICTURE_SIZE.0, "height": PICTURE_SIZE.1 } }, "h264": { "online": true } }) } else { serde_json::Value::Null },
+        }});
+        answer(&mut s, "200 OK", &state.to_string());
     } else if first.starts_with("POST /api/streamer/set_params") {
         if !signed_in {
             return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);

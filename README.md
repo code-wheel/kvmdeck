@@ -42,6 +42,8 @@ kvmdeck type HOST "hello"   # types on the far computer
 kvmdeck key HOST Enter      # taps keys by name
 kvmdeck key HOST ControlLeft+AltLeft+Delete   # presses keys together
 kvmdeck release HOST        # lets go of every key (for a key stuck down)
+kvmdeck report HOST         # looks at how the KVM's picture really behaves, and says it in a few lines
+kvmdeck report HOST --type-it   # the same, and types the report on the far computer
 kvmdeck check HOST          # is the sign-in still good
 kvmdeck cert HOST           # which certificate the KVM presents
 kvmdeck --help

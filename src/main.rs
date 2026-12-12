@@ -3,6 +3,8 @@
 mod conn;
 mod input;
 mod keys;
+mod probe;
+mod report;
 mod share;
 mod view;
 
@@ -22,6 +24,9 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
       --no-clipboard            stop sharing the clipboard, and forget the setting
       --picture WAY             get the picture this way and no better: h264 (the default: best first), jpeg,
                                 or stills. For when a better way misbehaves on your KVM.
+  kvmdeck report HOST           look at how the KVM's picture really behaves, and say it in a few lines
+      --type-it                 also type the report on the far computer (into whatever has the keyboard
+                                there), for when nothing can be copied across
   kvmdeck type HOST TEXT        type TEXT on the far computer, key by key (TEXT of - reads it from standard input)
   kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2 ...); join names with +
                                 to press them together (ControlLeft+AltLeft+Delete, AltLeft+Tab, MetaLeft)
@@ -90,6 +95,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     let clipboard = take_value(&mut args, "--clipboard")?;
     let clipboard_command = take_value(&mut args, "--clipboard-command")?;
     let no_clipboard = take_switch(&mut args, "--no-clipboard");
+    let type_it = take_switch(&mut args, "--type-it");
     let skip_ways = match take_value(&mut args, "--picture")?.as_deref() {
         None | Some("h264") => 0,
         Some("jpeg") => 1,
@@ -145,6 +151,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             }
             view::run(host, kvm.clipboard(), skip_ways)
         }
+        ["report", host] => report::run(host, type_it, &STOP),
         // The helper the window starts on the far computer for the shared clipboard. Not run by hand.
         ["clip-agent"] => share::agent(),
         ["release", host] => send(host, &keys::release_all(), hold, Duration::from_millis(2)),

@@ -196,7 +196,7 @@ fn the_window_shows_the_picture_and_carries_keys_and_mouse_and_lets_go_when_it_l
         let seen = fake.seen.lock().unwrap();
         assert!(seen.video_frames_sent > 0);
         assert!(
-            seen.params_set.iter().any(|asked| asked == "gl_webrtc=false&video_format=0"),
+            seen.params_set.starts_with(&["gl_webrtc=false".to_string(), "video_format=0".to_string()]),
             "the KVM must be switched to its standard video, and to H.264, before its H.264 route is used: {:?}",
             seen.params_set
         );
@@ -560,7 +560,7 @@ fn a_video_route_that_connects_and_stays_silent_is_given_up_on_and_the_window_sa
     assert!(opened.elapsed() < Duration::from_secs(16), "a silent video route held the window up for {:?}", opened.elapsed());
     wait_for("the title to say the picture is the JPEG run", 5, || window.title().contains(", live JPEG, "));
     assert!(
-        window.title().contains("(no H.264: the KVM's H.264 route sent 0 frames in 10 seconds and none became a picture)"),
+        window.title().contains("(no H.264: the KVM's H.264 route sent 0 frames in 10 seconds and none became a picture: no frames came)"),
         "the title should say what was seen on the silent route: {}",
         window.title()
     );

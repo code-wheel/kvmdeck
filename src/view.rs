@@ -191,13 +191,18 @@ fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
     };
     let (mut showed_pictures, mut bad_in_a_row, mut bytes) = (false, 0, 0);
     // What came before the first picture, in case none ever does: that is what tells us why.
-    let (opened, mut frames, mut first, mut trouble) = (Instant::now(), 0, String::new(), String::new());
+    let (opened, mut frames, mut first, mut trouble) = (Instant::now(), 0, Vec::<Vec<u8>>::new(), String::new());
     while !stop.load(Ordering::SeqCst) {
         if !showed_pictures && opened.elapsed() > FIRST_PICTURE {
             // A route that connects and then shows nothing must not keep the window waiting: say what was
             // seen, and let the next way have its turn.
-            let seen = if frames == 0 { String::new() } else { format!(" (they start {first}{trouble})") };
-            let why = format!("the KVM's H.264 route sent {frames} frames in {} seconds and none became a picture{seen}", FIRST_PICTURE.as_secs());
+            // The plain reason goes last, where a title bar cut short still shows it in the terminal line.
+            let seen = if frames == 0 { String::new() } else { format!(" (they start {}{trouble})", crate::probe::first_bytes(&first[0])) };
+            let why = format!(
+                "the KVM's H.264 route sent {frames} frames in {} seconds and none became a picture{seen}: {}",
+                FIRST_PICTURE.as_secs(),
+                crate::probe::why_no_picture(&first)
+            );
             return Live::Broke { showed_pictures: false, none_here: true, why };
         }
         let frame = match video.next_frame() {
@@ -207,8 +212,8 @@ fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
         };
         bytes += frame.len();
         frames += 1;
-        if first.is_empty() {
-            first = frame.iter().take(8).map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+        if first.len() < 20 && !showed_pictures {
+            first.push(frame.clone()); // kept only until the first picture, to explain it if none comes
         }
         let picture = match decoder.decode(&frame) {
             Ok(Some(picture)) => picture,

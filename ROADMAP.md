@@ -81,6 +81,11 @@ data on that: it counts keys never let go.
 - **Are the tests steady?** One was not: it failed about one run in three when the machine was busy. The
   cause was in the test (two tests could grab the same network port). After the fix, 50 runs under load
   passed.
+- `kvmdeck report HOST` is the tool for the question the tests cannot answer: what does this KVM really
+  send? It asks for the standard video as the window does, then tries each way of getting the picture for
+  a few seconds and writes down what came (how many frames, H.264 or H.265, whether the stream header is
+  there, whether the built-in decoder reads it, the KVM's own settings). `--type-it` types the report on
+  the far computer through the KVM, for when nothing can be copied across.
 - `e2e/judge.sh`: on the computer the KVM controls, says what the KVM's keyboard really typed, character
   by character, and which keys were never let go. `e2e/judge-test.sh` tests it with generated keys: 12 cases.
 - `e2e/live.sh HOST`: the live suite with no hands. kvmdeck types through the real KVM and the judge counts.

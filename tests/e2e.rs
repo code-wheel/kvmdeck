@@ -265,3 +265,70 @@ fn a_picture_way_that_does_not_exist_is_refused() {
     assert_eq!(code, 1);
     assert!(said.contains("--picture takes h264, jpeg or stills"), "{said}");
 }
+
+#[test]
+fn the_report_says_what_the_kvms_picture_really_does() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["report", &fake.host()], None);
+    assert_eq!(code, 0, "{said}");
+    println!("{said}"); // shown with --nocapture: what a report looks like
+    for words in [
+        "KVM server 4.16",
+        "own pipeline off: 200",
+        "ask for H.264: 200",
+        "video program up after",
+        "\"video_format\":0",
+        "H.264 route: ",
+        "kind: H.264 profile ",
+        " with its header",
+        "first bytes: 00 00 ",
+        "JPEG route: ",
+        "stills: 3 of 3 in ",
+    ] {
+        assert!(said.contains(words), "the report should hold {words:?}:\n{said}");
+    }
+    let decoded: u32 = said.split("built-in decoder: ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+    assert!(decoded > 20, "the built-in decoder should have read the stand-in's video:\n{said}");
+    assert!(fake.events().is_empty(), "a plain report must not type anything");
+}
+
+#[test]
+fn the_report_can_be_typed_on_the_far_computer_and_only_in_harmless_characters() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["report", &fake.host(), "--type-it"], None);
+    assert_eq!(code, 0, "{said}");
+    // Put the far computer's keys back together into what was typed there.
+    let (mut typed, mut shift) = (String::new(), false);
+    for (key, down) in fake.events() {
+        match (key.as_str(), down) {
+            ("ShiftLeft", state) => shift = state,
+            (_, false) => {}
+            ("Enter", true) => typed.push('\n'),
+            ("Space", true) => typed.push(' '),
+            (key, true) => {
+                let plain = match key {
+                    "Minus" => '-',
+                    "Equal" => '=',
+                    "Comma" => ',',
+                    "Period" => '.',
+                    "Slash" => '/',
+                    "Semicolon" => ';',
+                    k if k.starts_with("Key") => k.chars().last().unwrap().to_ascii_lowercase(),
+                    k if k.starts_with("Digit") => k.chars().last().unwrap(),
+                    other => panic!("an unexpected key was typed: {other}"),
+                };
+                typed.push(match (plain, shift) {
+                    (';', true) => ':',
+                    (c, true) => c.to_ascii_uppercase(),
+                    (c, false) => c,
+                });
+            }
+        }
+    }
+    assert!(typed.starts_with("kvmdeck-report: kvmdeck "), "{typed}");
+    assert!(typed.ends_with('\n') && typed.matches('\n').count() == 1, "one line, ended with Enter: {typed:?}");
+    assert!(typed.contains("own pipeline off: 200") && typed.contains("H.264 route: "), "{typed}");
+    assert!(typed.trim_end().chars().all(|c| c.is_ascii_alphanumeric() || " .,:/=-".contains(c)), "only harmless characters may be typed: {typed}");
+}

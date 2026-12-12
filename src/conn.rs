@@ -218,10 +218,43 @@ impl Kvm {
     ///
     /// A KVM that knows neither setting ignores them, so the answer is not checked. (A sign-in that ran out
     /// shows up on the very next request.)
+    ///
+    /// The steps and their order are the page's own: the pipeline switch, then the format, then a wait
+    /// until the KVM says its video program is up.
     fn use_the_standard_video(&self) -> Result<(), String> {
-        let url = format!("https://{}/api/streamer/set_params?gl_webrtc=false&video_format=0", self.host);
-        self.agent().post(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call().ok();
+        self.token()?;
+        self.set_param("gl_webrtc=false").ok();
+        self.set_param("video_format=0").ok();
+        let until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < until {
+            match self.streamer_state() {
+                Ok(state) if state["result"]["streamer"].is_null() => std::thread::sleep(Duration::from_millis(250)),
+                _ => break, // up, or a KVM that does not tell: either way, go on
+            }
+        }
         Ok(())
+    }
+
+    /// Change one setting of the KVM's video (`name=value`). Returns the KVM's answer as a status number.
+    pub fn set_param(&self, setting: &str) -> Result<u16, String> {
+        let url = format!("https://{}/api/streamer/set_params?{setting}", self.host);
+        match self.agent().post(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
+            Ok(reply) => Ok(reply.status()),
+            Err(ureq::Error::Status(code, _)) => Ok(code),
+            Err(e) => Err(format!("cannot reach {}: {e}", self.host)),
+        }
+    }
+
+    /// What the KVM says about its video right now, as it gives it.
+    pub fn streamer_state(&self) -> Result<serde_json::Value, String> {
+        let url = format!("https://{}/api/streamer", self.host);
+        let reply = match self.agent().get(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
+            Ok(reply) => reply,
+            Err(ureq::Error::Status(code, _)) => return Err(format!("the KVM answered {code} when asked about its video")),
+            Err(e) => return Err(format!("cannot reach {}: {e}", self.host)),
+        };
+        let text = reply.into_string().map_err(|e| format!("cannot read what the KVM says about its video: {e}"))?;
+        serde_json::from_str(&text).map_err(|_| "what the KVM says about its video is not JSON".to_string())
     }
 
     /// The KVM's live picture: one JPEG after another over one long connection.
