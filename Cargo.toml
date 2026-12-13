@@ -1,6 +1,6 @@
 [package]
 name = "kvmdeck"
-version = "0.1.0-dev"
+version = "0.1.1-dev"
 edition = "2021"
 description = "A native client for PiKVM-style remote KVMs. First target: the GL.iNet Comet."
 license = "Apache-2.0"

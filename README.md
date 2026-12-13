@@ -128,6 +128,17 @@ bash e2e/live.sh HOST        # the live suite, run on the computer the KVM contr
 character, and which keys were never let go. It works for anything that types through the KVM, a web page
 and a person included. If your KVM's web page drops or repeats keys, it can show you which ones.
 
+## Builds and releases
+
+Every pull request, and every commit on `main`, is checked on GitHub (`.github/workflows/ci.yml`): formatting,
+lint, `cargo test`, the window's tests on a hidden screen, and the Linux build itself, which is kept with the
+run so a pull request's build can be fetched and tried.
+
+A version tag (`v0.1.1-dev`) builds that version on GitHub and puts it on the release page
+(`.github/workflows/publish.yml`), where `kvmdeck update` finds it. Nobody uploads a build by hand.
+`release.json` holds the checks run before the tag is pushed and after the build is out. A version with a
+dash in it is a test build: copies of a test build follow it, and copies of a released build do not.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
