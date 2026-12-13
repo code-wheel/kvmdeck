@@ -80,6 +80,9 @@ pub struct Fake {
     /// The far computer's screen is asleep and wakes when a key or the mouse reaches it: the first event on
     /// the live channel brings the signal back.
     pub wakes_on_input: Arc<AtomicBool>,
+    /// The H.264 video is marked the way a real Comet's is (see `AsAComet`): not Baseline, and with every
+    /// picture's count written in the stream, in twos. The pictures themselves are the same.
+    pub comet_video: Arc<AtomicBool>,
     /// Counts the times the test cut every open connection.
     pub cuts: Arc<AtomicUsize>,
     /// Whether new live channels are let in. When not, the KVM is "there but not ready", as after a restart.
@@ -134,6 +137,8 @@ impl Fake {
         let headerless2 = headerless.clone();
         let (signal, wakes_on_input) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
         let (signal2, wakes2) = (signal.clone(), wakes_on_input.clone());
+        let comet_video = Arc::new(AtomicBool::new(false));
+        let comet_video2 = comet_video.clone();
         let (seen2, good2, stop2, live2, cuts2, letting2) = (seen.clone(), token_good.clone(), stop.clone(), live.clone(), cuts.clone(), letting_in.clone());
         let thread = std::thread::spawn(move || {
             while !stop2.load(Ordering::SeqCst) {
@@ -150,6 +155,7 @@ impl Fake {
                             headerless: headerless2.clone(),
                             signal: signal2.clone(),
                             wakes_on_input: wakes2.clone(),
+                            comet_video: comet_video2.clone(),
                             live: live2.clone(),
                             cuts: cuts2.clone(),
                             letting_in: letting2.clone(),
@@ -173,6 +179,7 @@ impl Fake {
             headerless,
             signal,
             wakes_on_input,
+            comet_video,
             live,
             cuts,
             letting_in,
@@ -236,9 +243,123 @@ pub struct Lines {
     headerless: Arc<AtomicBool>,
     signal: Arc<AtomicBool>,
     wakes_on_input: Arc<AtomicBool>,
+    comet_video: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
     cuts: Arc<AtomicUsize>,
     letting_in: Arc<AtomicBool>,
+}
+
+/// Marks H.264 video from the stand-in's encoder the way a real Comet's video is marked, without changing
+/// a picture in it. Two things differ, and a decoder treats video differently for them:
+/// - the kind: a Comet says High profile, where this encoder (like a PiKVM's) says Baseline. Here it says
+///   Main, which every piece of this video is allowed in. For anything but Baseline a decoder holds one
+///   picture back, in case later ones belong before it.
+/// - the count: a Comet numbers its pictures in the stream itself, in twos (0, 2, 4...), as most encoders
+///   do. This encoder leaves the number out, to be worked out from the order of arrival. Here every
+///   picture gets its number, in twos.
+pub struct AsAComet {
+    /// How many bits each picture's place in the order of arrival takes (the stream header says).
+    arrival_bits: usize,
+}
+
+impl AsAComet {
+    pub fn new() -> AsAComet {
+        AsAComet { arrival_bits: 0 }
+    }
+
+    /// One frame as the encoder made it, marked as a Comet would have.
+    pub fn mark(&mut self, frame: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for unit in Self::units(frame) {
+            let kind = unit[0] & 0x1f;
+            let mut bits = Self::bits(&unit[1..]);
+            if kind == 7 {
+                // The stream header. Its first byte is the kind of video: 77 is Main.
+                for (i, bit) in bits.iter_mut().take(8).enumerate() {
+                    *bit = 77 >> (7 - i) & 1 == 1;
+                }
+                let mut at = 24; // the kind, what it keeps to, the level
+                Self::number(&bits, &mut at); // which header this is
+                self.arrival_bits = Self::number(&bits, &mut at) as usize + 4;
+                let here = at;
+                assert_eq!(Self::number(&bits, &mut at), 2, "this encoder is expected to leave the picture count out");
+                // In its place: "the count is in the stream" (0), in 16 bits (written as 12, four less).
+                bits.splice(here..at, [true, false, false, false, true, true, false, true]);
+                // The header ends with a 1 and zeros up to a whole byte: put that ending on again.
+                while bits.pop() != Some(true) {}
+                bits.push(true);
+                while bits.len() % 8 != 0 {
+                    bits.push(false);
+                }
+            } else if kind == 1 || kind == 5 {
+                // A picture. After its place in the order of arrival (and, for a key frame, its key frame
+                // number) goes its count: twice its place.
+                let mut at = 0;
+                for _ in 0..3 {
+                    Self::number(&bits, &mut at); // where it starts, what sort it is, which settings it uses
+                }
+                let arrival = bits[at..at + self.arrival_bits].iter().fold(0u32, |n, bit| n << 1 | *bit as u32);
+                at += self.arrival_bits;
+                if kind == 5 {
+                    Self::number(&bits, &mut at);
+                }
+                let count = (arrival * 2) & 0xffff;
+                bits.splice(at..at, (0..16).map(|i| count >> (15 - i) & 1 == 1));
+            }
+            out.extend([0, 0, 0, 1, unit[0]]);
+            let mut zeros = 0;
+            for byte in bits.chunks(8).map(|byte| byte.iter().fold(0u8, |n, bit| n << 1 | *bit as u8)) {
+                if zeros >= 2 && byte <= 3 {
+                    out.push(3); // the guard that keeps video bytes from looking like the start of a unit
+                    zeros = 0;
+                }
+                out.push(byte);
+                zeros = if byte == 0 { zeros + 1 } else { 0 };
+            }
+        }
+        out
+    }
+
+    /// The units a frame is made of, each without the marker before it.
+    fn units(frame: &[u8]) -> Vec<&[u8]> {
+        let starts: Vec<usize> = (0..frame.len().saturating_sub(2)).filter(|&at| frame[at..at + 3] == [0, 0, 1]).map(|at| at + 3).collect();
+        let mut out = Vec::new();
+        for (i, &start) in starts.iter().enumerate() {
+            let mut end = starts.get(i + 1).map_or(frame.len(), |next| next - 3);
+            while end > start && frame[end - 1] == 0 {
+                end -= 1;
+            }
+            out.push(&frame[start..end]);
+        }
+        out
+    }
+
+    /// A unit's bytes as bits, with the guard bytes taken out.
+    fn bits(bytes: &[u8]) -> Vec<bool> {
+        let (mut out, mut zeros) = (Vec::new(), 0);
+        for &byte in bytes {
+            if zeros >= 2 && byte == 3 {
+                zeros = 0;
+                continue;
+            }
+            out.extend((0..8).map(|i| byte >> (7 - i) & 1 == 1));
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+        }
+        out
+    }
+
+    /// A number written the way H.264 writes its small ones: some zeros, a one, then as many more bits.
+    fn number(bits: &[bool], at: &mut usize) -> u32 {
+        let mut zeros = 0;
+        while !bits[*at] {
+            zeros += 1;
+            *at += 1;
+        }
+        *at += 1;
+        let more = bits[*at..*at + zeros].iter().fold(0u32, |n, bit| n << 1 | *bit as u32);
+        *at += zeros;
+        (1 << zeros) - 1 + more
+    }
 }
 
 pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<Seen>>, token_good: Arc<AtomicBool>, mode: Mode, lines: Lines) {
@@ -357,6 +478,7 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
             (PICTURE_SIZE.0 as usize, PICTURE_SIZE.1 as usize),
         ));
         let mut encoder: Option<openh264::encoder::Encoder> = None;
+        let mut as_a_comet = AsAComet::new();
         let (mut key_wanted, mut last_frame) = (true, Instant::now() - Duration::from_secs(1));
         while token_good.load(Ordering::SeqCst) && lines.cuts.load(Ordering::SeqCst) == cuts_at_start {
             match ws.read() {
@@ -391,10 +513,15 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                 if key_wanted {
                     encoder.force_intra_frame();
                 }
-                let frame = encoder.encode(&far_screen).unwrap().to_vec();
+                let mut frame = encoder.encode(&far_screen).unwrap().to_vec();
                 last_frame = Instant::now();
                 if frame.is_empty() {
                     continue; // the encoder had nothing new to say about an unchanged screen
+                }
+                // (Every frame goes through the marker, used or not, so it always knows the stream's header.)
+                let marked = as_a_comet.mark(&frame);
+                if lines.comet_video.load(Ordering::SeqCst) {
+                    frame = marked;
                 }
                 let mut message = vec![1, key_wanted as u8];
                 message.extend(frame);

@@ -297,6 +297,28 @@ fn the_report_says_what_the_kvms_picture_really_does() {
 }
 
 #[test]
+fn video_marked_as_a_comets_is_read_frame_after_frame() {
+    // A real Comet's video is High profile and numbers its pictures in twos; the stand-in's own (like a
+    // PiKVM's) is Baseline. For anything but Baseline the decoder holds one picture back, and with that
+    // numbering it never lets it go by itself. Taking it out after every frame used up one of the decoder's
+    // few picture slots each time. On the Comet that was four pictures after each key frame and then "out of
+    // memory" until the next: in the window, two pictures a second and an error flickering in the title.
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    fake.comet_video.store(true, std::sync::atomic::Ordering::SeqCst);
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["report", &fake.host()], None);
+    assert_eq!(code, 0, "{said}");
+    let route = said.lines().find(|line| line.starts_with("H.264 route: ")).unwrap_or_else(|| panic!("no H.264 line:\n{said}"));
+    println!("{route}"); // shown with --nocapture
+    assert!(route.contains("kind: H.264 profile 77 "), "the stand-in should be sending Main profile here: {route}");
+    assert!(!route.contains(", decoder: "), "the decoder should have nothing to complain of: {route}");
+    let number = |before: &str| -> u32 { route.split(before).nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0) };
+    let (frames, pictures) = (number("H.264 route: "), number("built-in decoder: "));
+    // One picture is still in the decoder at the end: it comes out when the next frame goes in.
+    assert!(frames > 20 && pictures + 1 >= frames, "every frame but the last should have become a picture, {pictures} of {frames} did: {route}");
+}
+
+#[test]
 fn the_report_says_in_plain_words_when_the_far_computer_sends_no_picture() {
     // What a real Comet gave with the far screen asleep: every route up, and nothing on any of them.
     let (fake, dir) = (Fake::start(Mode::Normal), settings());

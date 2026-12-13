@@ -723,3 +723,28 @@ fn the_plainer_ways_of_getting_the_picture_say_it_too_and_wait_for_the_far_compu
     wait_for("stills, once there is a picture", 15, || window.title().contains(", stills, "));
     assert_picture(&window);
 }
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn video_marked_as_a_comets_plays_steadily() {
+    // On a real Comet the picture came at two a second with "the KVM's video cannot be read" flickering in the
+    // title: the decoder gave out on the fifth frame after every key frame. Its video is High profile with
+    // its pictures numbered in twos; the stand-in's own is Baseline, which never showed it.
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    fake.comet_video.store(true, std::sync::atomic::Ordering::SeqCst);
+    sign_in(&fake, &dir);
+    let window = Window::open(&fake, &dir);
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(4) {
+        let title = window.title();
+        assert!(title.contains(", live H.264, ") && !title.contains("no picture"), "the picture should stay up, as H.264 video: {title}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_picture(&window);
+    let title = window.title();
+    let a_second: u32 = title.split(" pictures a second").next().and_then(|before| before.rsplit(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+    assert!(a_second >= 15, "the stand-in sends 30 frames a second, and nearly all should show: {title}");
+    assert!(!title.contains("(no "), "no way of getting the picture should have been given up on: {title}");
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.key_frames_asked, 0, "the decoder should never have lost its place and needed a key frame");
+}

@@ -181,13 +181,30 @@ type Show = fn(&Kvm, &Publish, &AtomicBool) -> Live;
 const FIRST_PICTURE: Duration = Duration::from_secs(10);
 
 /// Shows the KVM's H.264 video for as long as it comes.
+/// The H.264 decoder, set up for a KVM's live video.
+///
+/// Left to itself the decoder's wrapper takes out ("flushes") whatever picture the decoder is holding after
+/// every frame. Baseline video is never held, so for that it does nothing. Any other kind is held one
+/// picture back, in case a later one belongs before it, and each flush leaves one of the decoder's few
+/// picture slots marked busy for good. A real Comet sends High profile and numbers its pictures in twos,
+/// which this decoder never lets go by itself: so every frame was flushed, the slots ran out on the fifth
+/// frame after each key frame ("out of memory"), and nothing more could be read until the next key frame.
+/// In the window that was two pictures a second with an error flickering in the title.
+///
+/// With no flush each picture comes out when the next frame goes in: one frame later (a sixtieth of a
+/// second on a Comet, which sends frames even when the screen is still), and nothing is used up.
+pub fn video_decoder() -> Result<openh264::decoder::Decoder, openh264::Error> {
+    use openh264::decoder::{Decoder, DecoderConfig, Flush};
+    Decoder::with_api_config(openh264::OpenH264API::from_source(), DecoderConfig::new().flush_after_decode(Flush::NoFlush))
+}
+
 fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
     let mut video = match kvm.video() {
         Ok(video) => video,
         Err(why) if why.starts_with(conn::SIGNED_OUT) => return Live::SignedOut(why),
         Err(why) => return Live::Broke { showed_pictures: false, none_here: why.starts_with("the KVM"), why },
     };
-    let mut decoder = match openh264::decoder::Decoder::new() {
+    let mut decoder = match video_decoder() {
         Ok(decoder) => decoder,
         Err(e) => return Live::Broke { showed_pictures: false, none_here: true, why: format!("the KVM's video cannot be read here: {e}") },
     };

@@ -71,11 +71,11 @@ data on that: it counts keys never let go.
 
 ## Tests
 
-- `cargo test`: 38 unit tests, and 27 end-to-end tests that run the real program against a stand-in KVM
+- `cargo test`: 38 unit tests, and 28 end-to-end tests that run the real program against a stand-in KVM
   server on the same machine over real TLS, HTTP and WebSocket (`tests/e2e.rs`). No device needed.
 - `e2e/view-test.sh`: the window, end to end, on private hidden screens (Xvfb). Real key presses, mouse
   moves and clicks go into the real window; the stand-in writes down what reaches it; a screenshot checks
-  the picture; a second private screen stands in for the far computer's desktop. Fourteen tests. They cover:
+  the picture; a second private screen stands in for the far computer's desktop. Fifteen tests. They cover:
   the live picture, and stills when a KVM has no live picture; a plain key, a held key (one press, not
   many), Shift around a key; the mouse at the middle, the corners and off-centre points, a click, the
   wheel; keys and buttons let go when another window takes the keyboard; a key already down when the
@@ -83,7 +83,13 @@ data on that: it counts keys never let go.
   connection that comes back, with nothing typed before or during the drop turning up after it; the
   shared clipboard both ways, remembered, switched off, and failing without taking the window down; and a
   far computer that sends no picture, at the start (said so, and a key pressed in the window wakes it) and
-  part-way (said so, the window goes dark, and the picture comes back by the same way).
+  part-way (said so, the window goes dark, and the picture comes back by the same way); and video marked
+  the way a real Comet's is, which must play steadily.
+- **The stand-in's video was not like a Comet's, and that hid a fault.** Its encoder (like a PiKVM's) makes
+  Baseline video and leaves each picture's number out. A real Comet sends High profile and numbers its
+  pictures in twos, and the decoder treats that differently (see Live video, below). The stand-in can now
+  mark its video the Comet's way (`comet_video`), with the pictures themselves unchanged. With that on,
+  the code as it was fails just as it did on the device: three pictures, then the same two decoder errors.
 - **Do the tests catch real faults?** We put 38 deliberate faults into the client one at a time. Each made
   a test fail. A few slipped through at first; the tests were tightened until they did not.
 - **Are the tests steady?** One was not: it failed about one run in three when the machine was busy. The
@@ -113,9 +119,18 @@ data on that: it counts keys never let go.
    the window has the keyboard. One long-lived session. Every key and button that is down is let go when
    the window loses the keyboard, closes, or is stopped. Keys are sent by position. A key already down
    when the window gets the keyboard is not passed on.
-3. **Live video.** *Built against the stand-in server, which sends real H.264. On a real Comet, three
-   tries so far ended on stills: neither H.264 nor the JPEG run showed a picture. The reason we then found
-   in its server code is the one below (its own video pipeline was on). Not yet tried there with the fix.*
+3. **Live video.** *Built against the stand-in server, which sends real H.264. On a real Comet
+   (2026-12-13, far screen 2560x1440 at 60): H.264 shows at a steady 60 pictures a second, about 1 Mbit/s
+   on a still desktop; stills work; the run of JPEGs does not (see Known gaps).*
+   **What it took on the real Comet.** Its H.264 is High profile, level 5.0, with its key frame kept as a
+   long-term reference and its pictures numbered in twos. For anything but Baseline, OpenH264 holds one
+   picture back, and with that numbering it never lets it go by itself. The decoder's wrapper took it out
+   ("flushed") after every frame, and each flush left one of the decoder's four picture slots marked busy
+   for good. So the fifth frame after every key frame got "out of memory", the decoder started over, and
+   nothing could be read until the next key frame: two pictures a second, and "the KVM's video cannot be
+   read" flickering in the title. Now the decoder is never flushed. Each picture comes out when the next
+   frame goes in: one frame later, which on a Comet is a sixtieth of a second, since it sends frames even
+   when the screen is still. Found with `kvmdeck report`, a capture of the frames, and the decoder's own log.
    Three ways, best first. **H.264** over the KVM's own route for it (`/api/media/ws`): one frame a message,
    decoded here with OpenH264; a small fraction of the bytes of the others. **The run of JPEGs**
    (`/streamer/stream`, as uStreamer sends it): one thread only reads, so pictures never pile up unread, and
@@ -170,3 +185,15 @@ data on that: it counts keys never let go.
   in: the window then says "the KVM has no picture right now", as before.
 - Whether a real Comet's run of JPEGs ends or just goes quiet when the far screen goes off part-way is not
   known. If it goes quiet, the window takes up to 10 seconds to say so on that way.
+- **The run of JPEGs does not work on a real Comet as we ask for it.** With its video set to H.264, the
+  route we take JPEGs from (`/streamer/stream`) answers with `video/h264`. `kvmdeck report` says so, and
+  `--picture jpeg` ends on stills there. What the Comet wants in order to send JPEGs is not yet known.
+- A picture that is not Baseline shows one frame late. A KVM that sent such video only when the screen
+  changed would show each change when the next one came. None is known: a Comet sends 60 frames a second
+  with the screen still, and a PiKVM sends Baseline, which is not held back. If one turns up, ask it for
+  a key frame when its video pauses: that pushes the held picture out.
+- **The live keyboard suite cannot run as it is written.** `e2e/live.sh` runs on the computer the KVM
+  controls and calls the KVM from there. Where the KVM can only be reached from another computer, the
+  typing has to come from that one and the counting (`e2e/judge.sh`) still has to happen on the controlled
+  one. It needs a way to run the two halves on two computers. The keyboard has still never been measured
+  on a real Comet.
