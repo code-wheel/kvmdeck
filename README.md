@@ -21,7 +21,9 @@ you get a web page. kvmdeck is a small native program that talks to the KVM's ow
 - **How far it is proven:** the tests run the real program, window included, against a stand-in KVM server.
   On a real Comet, sign-in and the window have worked from one Linux desktop (December 2026), and the
   picture has been measured: live H.264 at a steady 60 pictures a second from a 2560x1440 screen. The
-  keyboard has not been measured there yet. Expect rough edges.
+  window has been used there to restart a computer into its firmware setup and change a setting, by
+  keyboard, with the picture holding at 59 to 60 a second. The keyboard has not been measured there yet
+  (no count of keys lost or doubled). Expect rough edges.
 - **PiKVM:** the Comet's server is a fork of PiKVM's, and kvmdeck uses the interface PiKVM documents, so
   it should work there too. Nobody has tried it yet.
 
