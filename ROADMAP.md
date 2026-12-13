@@ -197,3 +197,19 @@ data on that: it counts keys never let go.
   typing has to come from that one and the counting (`e2e/judge.sh`) still has to happen on the controlled
   one. It needs a way to run the two halves on two computers. The keyboard has still never been measured
   on a real Comet.
+- **The live video's colours follow one fixed formula, not what the video declares.** The decoder library
+  turns each picture to RGB as limited-range BT.601 (black at 16, white at 235, stretched to 0 and 255).
+  Until its version 0.9 it took video as full range, so limited-range video looked a little washed out.
+  **A real Comet sends limited range** (measured 2026-12-13, far screen 2560x1440). Its stream header
+  declares nothing about colour. On a real desktop, a plain black square came out at 16 and a plain white
+  bar at about 235, in a still and in the video alike. So the formula now in use is the right one for a
+  Comet, as it is for the stand-in. A KVM that sent full-range video would be shown with its darkest and
+  lightest parts clipped, whether or not it said so: reading the header and doing this step ourselves
+  would fix that. Whether a Comet's colours follow BT.601 or BT.709 is not measured (the header does not
+  say, and a still cannot tell, since it is made from the same numbers).
+- **A Comet's stills are slightly washed out.** They carry the same limited-range numbers as its video,
+  in a JPEG, which is read as full range. So `--picture stills`, and the fallback to stills, show black
+  as dark grey there (16 of 255) and white as light grey (about 235). Not corrected: whether every Comet
+  does this, or only this one's setup, is not known.
+- A key frame at 2560x1440 takes about 32 ms to decode here, twice what 60 pictures a second allows. A
+  Comet sends about one a second, so one picture a second arrives a frame late. Not noticed by eye.
