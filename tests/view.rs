@@ -79,6 +79,14 @@ impl Window {
     }
 
     fn open_with(fake: &Fake, settings: &std::path::Path, more: &[&str]) -> Window {
+        let window = Window::start(fake, settings, more);
+        wait_for("the first pictures", 15, || window.title().contains("pictures a second"));
+        window.take_keyboard();
+        window
+    }
+
+    /// Start the program and find its window, without waiting for a picture in it.
+    fn start(fake: &Fake, settings: &std::path::Path, more: &[&str]) -> Window {
         assert!(
             std::env::var("KVMDECK_PRIVATE_SCREEN").is_ok(),
             "this test makes real key presses and mouse clicks: run it with `bash e2e/view-test.sh`, which gives it a private screen"
@@ -109,8 +117,6 @@ impl Window {
             assert!(Instant::now() < until, "waited 15 s for the window to open, and kvmdeck is still running");
             std::thread::sleep(Duration::from_millis(20));
         }
-        wait_for("the first pictures", 15, || window.title().contains("pictures a second"));
-        window.take_keyboard();
         window
     }
 
@@ -155,14 +161,28 @@ impl Drop for Window {
     }
 }
 
-/// The window shows the stand-in's far screen: its four plain blocks, the right way up, in the right colours.
-fn assert_picture(window: &Window) {
+/// The colours the window shows at the middle of each of its quarters, read back from the screen.
+fn quarters(window: &Window) -> Vec<Vec<i32>> {
     let (x, y, w, h) = window.place();
     assert!((w * 9 - h * 16).abs() <= 16, "the window should open 16 by 9, it is {w}x{h}");
     let kept = format!("{}/window.png", env!("CARGO_TARGET_TMPDIR")); // what the window looked like, to look at after
     let shot = python(QUARTERS, &[&x.to_string(), &y.to_string(), &w.to_string(), &h.to_string(), &kept]);
     let seen: Vec<Vec<i32>> = shot.lines().map(|l| l.split(' ').map(|v| v.parse().unwrap()).collect()).collect();
     assert_eq!(seen.len(), 4);
+    seen
+}
+
+/// The window shows no picture at all: all of it is the dark of its own background.
+fn is_dark(window: &Window) -> bool {
+    quarters(window).iter().all(|got| got.iter().all(|part| (part - 0x20).abs() <= 8))
+}
+
+/// What the window's title says when the far computer sends the KVM no picture.
+const NO_PICTURE: &str = "the far computer sends no picture: its screen is asleep, off, or unplugged";
+
+/// The window shows the stand-in's far screen: its four plain blocks, the right way up, in the right colours.
+fn assert_picture(window: &Window) {
+    let seen = quarters(window);
     for (block, (got, want)) in seen.iter().zip(PICTURE_BLOCKS).enumerate() {
         let off = got.iter().zip(want).map(|(g, w)| (g - w as i32).abs()).max().unwrap();
         assert!(off <= 40, "block {block} of the picture is {got:?} on screen, the far screen shows {want:?}");
@@ -609,4 +629,97 @@ fn video_that_comes_without_its_header_is_started_afresh_and_then_shows() {
     let seen = fake.seen.lock().unwrap();
     assert_eq!(seen.video_restarts, 1, "the KVM's video should have been started afresh once, and only once");
     assert_eq!((seen.live_pictures_sent, seen.pictures_served), (0, 0), "no lesser way should have been needed");
+}
+
+#[test]
+#[ignore = "makes real key presses: run it with e2e/view-test.sh"]
+fn a_far_computer_that_sends_no_picture_is_said_so_and_a_key_pressed_in_the_window_wakes_it() {
+    // What a real Comet did with the far screen asleep: every way of getting the picture was up, and none had
+    // one to give. The window stayed blank and gave no reason.
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    fake.signal.store(false, std::sync::atomic::Ordering::SeqCst);
+    fake.wakes_on_input.store(true, std::sync::atomic::Ordering::SeqCst);
+    sign_in(&fake, &dir);
+    let mut window = Window::start(&fake, &dir, &[]);
+    // Said soon: well before any way of getting the picture would have been given up on.
+    wait_for("the title to say the far computer sends no picture", 8, || window.title().contains(NO_PICTURE));
+    assert!(window.title().contains("A key pressed here may wake it"), "the title should say what can be done: {}", window.title());
+    assert!(is_dark(&window), "with no picture the window should be dark");
+    assert!(fake.seen.lock().unwrap().all.is_empty(), "nothing may be pressed or moved on the far computer to find this out");
+
+    // The person at the window presses Shift; the far screen wakes; the picture comes, by the best way.
+    window.take_keyboard();
+    assert!(window.title().contains(NO_PICTURE), "still no picture, and nothing sent yet: {}", window.title());
+    window.input(&["key", "Shift_L"]);
+    wait_for("the far computer's picture, as H.264 video", 15, || window.title().contains(", live H.264, "));
+    assert_picture(&window);
+    assert_eq!(keys(&fake), vec![key("ShiftLeft", true), key("ShiftLeft", false)], "only the key the person pressed");
+    assert!(!window.title().contains("(no "), "no way of getting the picture should have been given up on: {}", window.title());
+    {
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!((seen.live_pictures_sent, seen.pictures_served), (0, 0), "no lesser way should have been fallen back to while there was no picture");
+    }
+
+    // And it was said in the terminal too, both ways.
+    python(ASK_TO_CLOSE, &[&window.id]);
+    wait_for("the program to end", 10, || window.ended().is_some());
+    let mut said = String::new();
+    std::io::Read::read_to_string(window.child.stderr.as_mut().unwrap(), &mut said).unwrap();
+    assert!(said.contains(&format!("kvmdeck: {NO_PICTURE}")) && said.contains("the far computer sends a picture again"), "{said}");
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn a_far_computer_that_stops_sending_part_way_is_said_so_and_its_picture_comes_back_by_itself() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let window = Window::open(&fake, &dir);
+    assert!(window.title().contains(", live H.264, "), "{}", window.title());
+    assert_picture(&window);
+
+    // The far computer's screen goes to sleep, or it is switched off.
+    fake.signal.store(false, std::sync::atomic::Ordering::SeqCst);
+    wait_for("the title to say the far computer sends no picture", 8, || window.title().contains(NO_PICTURE));
+    // Its last picture must not stay up as if it were still its screen.
+    wait_for("the window to go dark", 5, || is_dark(&window));
+
+    // It comes back (someone woke it, or it has started again): so does the picture, by the same way as before.
+    fake.signal.store(true, std::sync::atomic::Ordering::SeqCst);
+    wait_for("the far computer's picture, as H.264 video again", 15, || window.title().contains(", live H.264, "));
+    assert_picture(&window);
+    assert!(!window.title().contains("(no "), "no way of getting the picture should have been given up on: {}", window.title());
+    assert!(keys(&fake).is_empty(), "no key may be pressed on the far computer to find out or to wake it: {:?}", keys(&fake));
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!((seen.live_pictures_sent, seen.pictures_served), (0, 0), "no lesser way should have been fallen back to");
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn the_plainer_ways_of_getting_the_picture_say_it_too_and_wait_for_the_far_computer() {
+    for (way, shown) in [("jpeg", ", live JPEG, "), ("stills", ", stills, ")] {
+        let (fake, dir) = (Fake::start(Mode::Normal), settings());
+        fake.signal.store(false, std::sync::atomic::Ordering::SeqCst);
+        // Only a KVM's standard video program says what comes in from the far computer. Asking for the run of
+        // JPEGs switches a Comet to it; asking for stills does not, so here it is on already.
+        fake.own_pipeline.store(way == "jpeg", std::sync::atomic::Ordering::SeqCst);
+        sign_in(&fake, &dir);
+        let window = Window::start(&fake, &dir, &["--picture", way]);
+        wait_for("the title to say the far computer sends no picture", 8, || window.title().contains(NO_PICTURE));
+        assert!(is_dark(&window), "with no picture the window should be dark ({way})");
+        fake.signal.store(true, std::sync::atomic::Ordering::SeqCst);
+        wait_for("the far computer's picture, the way asked for", 15, || window.title().contains(shown));
+        assert_picture(&window);
+        assert!(!window.title().contains("(no "), "the way asked for should not have been given up on ({way}): {}", window.title());
+    }
+
+    // A Comet still running its own video gives stills and no word on what comes in from the far computer.
+    // Held to stills, the window can then only say that the KVM has no picture. It shows it once there is one.
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    fake.signal.store(false, std::sync::atomic::Ordering::SeqCst);
+    sign_in(&fake, &dir);
+    let window = Window::start(&fake, &dir, &["--picture", "stills"]);
+    wait_for("the title to say the KVM has no picture", 8, || window.title().contains("no picture: the KVM has no picture right now"));
+    fake.signal.store(true, std::sync::atomic::Ordering::SeqCst);
+    wait_for("stills, once there is a picture", 15, || window.title().contains(", stills, "));
+    assert_picture(&window);
 }

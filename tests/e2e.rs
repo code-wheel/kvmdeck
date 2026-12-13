@@ -293,6 +293,109 @@ fn the_report_says_what_the_kvms_picture_really_does() {
     assert!(fake.events().is_empty(), "a plain report must not type anything");
     assert_eq!(fake.seen.lock().unwrap().dropped_for_silence, 0, "the report must keep answering the server while it is busy");
     assert!(!said.contains("closed the live channel"), "{said}");
+    assert!(!said.contains("sends no picture"), "the far computer does send a picture here:\n{said}");
+}
+
+#[test]
+fn the_report_says_in_plain_words_when_the_far_computer_sends_no_picture() {
+    // What a real Comet gave with the far screen asleep: every route up, and nothing on any of them.
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    fake.signal.store(false, Ordering::SeqCst);
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["report", &fake.host()], None);
+    assert_eq!(code, 0, "{said}");
+    println!("{said}"); // shown with --nocapture
+    let plainly = format!(
+        "the far computer sends no picture: its screen is asleep, off, or unplugged. If it is asleep, this may wake it: kvmdeck key {} ShiftLeft",
+        fake.host()
+    );
+    for words in [
+        "video program up after",
+        "\"real_resolution\":\"no_signal\"",
+        "H.264 route: 0 frames",
+        "JPEG route: the KVM answered 502",
+        "stills: 0 of 3",
+        plainly.as_str(),
+    ] {
+        assert!(said.contains(words), "the report should hold {words:?}:\n{said}");
+    }
+    assert!(said.find(&plainly) > said.find("stills: "), "the plain reason comes last, after the numbers it explains:\n{said}");
+    assert!(fake.seen.lock().unwrap().all.is_empty(), "a report must not press a key or move the mouse, to find out or to wake the far computer");
+}
+
+/// The names of what is kept in a settings folder.
+fn kept(settings: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        std::fs::read_dir(settings.join("kvmdeck")).unwrap().map(|file| file.unwrap().file_name().to_string_lossy().to_string()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_kvm_signed_in_to_under_one_name_is_found_under_another_by_its_certificate() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir); // by its address
+    let name = format!("localhost:{}", fake.port); // the same KVM, by a name
+    let (code, said) = kvmdeck(&dir, &["key", &name, "Enter"], None);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("{name} is the KVM you signed in to as {}", fake.host())), "it should say whose sign-in it is using: {said}");
+    assert_eq!(fake.events(), pairs(&[("Enter", true), ("Enter", false)]));
+    let (code, said) = kvmdeck(&dir, &["check", &name], None);
+    assert!(code == 0 && said.lines().next() == Some("signed in"), "{said}");
+
+    // Signing in under the second name renews the one sign-in. It does not start another.
+    let (code, said) = kvmdeck(&dir, &["login", &name, "--password-stdin"], Some(&format!("{PASSWORD}\n")));
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains("first sign-in"), "it is not a first sign-in to this KVM: {said}");
+    assert_eq!(kept(&dir), vec![format!("{}.cert", fake.host()), format!("{}.token", fake.host())], "one KVM, one sign-in");
+
+    // When that sign-in runs out, the way back is given with the name that was typed.
+    fake.token_good.store(false, Ordering::SeqCst);
+    let (code, said) = kvmdeck(&dir, &["key", &name, "Enter"], None);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("sign-in has run out") && said.contains(&format!("kvmdeck login {name}")), "{said}");
+    assert_eq!(fake.events().len(), 2, "nothing more was typed");
+}
+
+#[test]
+fn another_kvm_is_not_taken_for_the_one_signed_in_to_and_is_never_shown_the_token() {
+    let (mut known, stranger, dir) = (Fake::start(Mode::Normal), Fake::start(Mode::Normal), settings());
+    sign_in(&known, &dir);
+    let before = kept(&dir);
+    for args in [vec!["type", "HOST", "a"], vec!["key", "HOST", "Enter"], vec!["release", "HOST"], vec!["check", "HOST"], vec!["report", "HOST"]] {
+        let args: Vec<String> = args.iter().map(|a| a.replace("HOST", &stranger.host())).collect();
+        let (code, said) = kvmdeck(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), None);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains(&format!("kvmdeck login {}", stranger.host())), "{said}");
+        assert!(
+            said.contains(&format!(
+                "You have a sign-in for {}. {} presents a different certificate, so it is not the same KVM.",
+                known.host(),
+                stranger.host()
+            )),
+            "it should say which sign-in there is, and why it is not this KVM's: {said}"
+        );
+    }
+    {
+        let seen = stranger.seen.lock().unwrap();
+        assert!(seen.connections >= 5, "it should have looked at the certificate each time");
+        assert_eq!((seen.tokens_offered, seen.logins.len(), seen.all.len()), (0, 0, 0), "a KVM that is not the one signed in to must be sent nothing");
+    }
+
+    // The KVM signed in to, reached by another name, with something else answering there: the same.
+    let name = format!("localhost:{}", known.port);
+    known.become_an_impostor();
+    let (code, said) = kvmdeck(&dir, &["key", &name, "Enter"], None);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("is not known yet") && said.contains("presents a different certificate"), "{said}");
+    let seen = known.seen.lock().unwrap();
+    assert_eq!((seen.tokens_offered, seen.all.len()), (0, 0), "the token went to something that only answers at the KVM's other name");
+
+    // A name that cannot be reached at all says that, and still says which sign-in there is.
+    let (code, said) = kvmdeck(&dir, &["key", "127.0.0.1:1", "Enter"], None);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("127.0.0.1:1 is not known yet") && said.contains("could not be reached to see whether it is the same KVM"), "{said}");
+    assert_eq!(kept(&dir), before, "none of this may change what is kept");
 }
 
 #[test]

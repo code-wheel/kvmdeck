@@ -38,6 +38,9 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
   kvmdeck update                fetch the newest build and put it in place of this one (checked against the
                                 release page's checksum; the build in place is kept as kvmdeck.previous)
 
+  HOST is the KVM's name or address. One sign-in does for all of a KVM's names: under a name not used
+  before, kvmdeck knows the KVM by its certificate and uses the sign-in it has.
+
   --hold MS           how long each key stays down (default 40)
   --gap MS            the pause after each key comes up (default 20)
   --show-password     with login: show the password as you type it
@@ -155,7 +158,8 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             } else if let Some(command) = &clipboard_command {
                 kvm.set_clipboard(Some(command))?;
             }
-            view::run(host, kvm.clipboard(), skip_ways)
+            let clipboard = kvm.clipboard();
+            view::run(kvm, clipboard, skip_ways)
         }
         ["update"] => update::run(),
         ["report", host] => report::run(host, type_it, &STOP),
@@ -206,7 +210,7 @@ fn login(host: &str, user: &str, password_stdin: bool, show_password: bool) -> R
 fn send(host: &str, steps: &[keys::Step], hold: Duration, gap: Duration) -> Result<(), String> {
     let kvm = conn::Kvm::open(host)?;
     if !kvm.knows_certificate() {
-        return Err(format!("{host} is not known yet. Run: kvmdeck login {host}"));
+        return Err(kvm.not_known());
     }
     let (mut channel, version) = kvm.channel(false)?;
     let sent = conn::send_steps(&mut channel, steps, hold, gap, &STOP)?;

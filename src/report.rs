@@ -177,7 +177,7 @@ fn safe_to_type(text: &str) -> String {
 pub fn run(host: &str, type_it: bool, stop: &AtomicBool) -> Result<(), String> {
     let kvm = Kvm::open(host)?;
     if !kvm.knows_certificate() {
-        return Err(format!("{host} is not known yet. Run: kvmdeck login {host}"));
+        return Err(kvm.not_known());
     }
     // A live channel that asks for the picture, as the window's does: the KVM runs its video only for one.
     let (channel, version) = kvm.channel(true)?;
@@ -219,6 +219,11 @@ pub fn run(host: &str, type_it: bool, stop: &AtomicBool) -> Result<(), String> {
     lines.push(format!("H.264 route: {}", video_route(&kvm, stop)));
     lines.push(format!("JPEG route: {}", jpeg_route(&kvm)));
     lines.push(format!("stills: {}", stills(&kvm)));
+    // The plain reason, when the KVM itself gives it: every way above is then up and has nothing to show.
+    // Asked now, not taken from the start: a video program that is just starting may say it for a moment.
+    if kvm.far_computer_silent() == Ok(true) {
+        lines.push(format!("{}. If it is asleep, this may wake it: kvmdeck key {host} ShiftLeft", conn::NO_SIGNAL_WHY));
+    }
     let held = keeper.hand_back();
     if held.is_none() {
         lines.push("note: the KVM closed the live channel while this report ran".to_string());
