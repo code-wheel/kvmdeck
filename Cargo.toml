@@ -4,7 +4,7 @@ version = "0.1.0-dev"
 edition = "2021"
 description = "A native client for PiKVM-style remote KVMs. First target: the GL.iNet Comet."
 license = "Apache-2.0"
-repository = "https://github.com/mowens3/kvmdeck"
+repository = "https://github.com/code-wheel/kvmdeck"
 readme = "README.md"
 publish = false   # not on crates.io yet
 
