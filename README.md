@@ -36,8 +36,12 @@ issues, not with them.
 On Linux (x86-64, glibc 2.34 or newer: Ubuntu 22.04, Debian 12, Fedora 35 and later), copy and run:
 
 ```
-mkdir -p ~/.local/bin && curl -fL -o ~/.local/bin/kvmdeck.new https://github.com/code-wheel/kvmdeck/releases/latest/download/kvmdeck-x86_64-linux && chmod +x ~/.local/bin/kvmdeck.new && mv ~/.local/bin/kvmdeck.new ~/.local/bin/kvmdeck && ~/.local/bin/kvmdeck --version
+mkdir -p ~/.local/bin && curl -fL -o ~/.local/bin/kvmdeck.new https://github.com/code-wheel/kvmdeck/releases/download/v0.1.1-dev/kvmdeck-x86_64-linux && chmod +x ~/.local/bin/kvmdeck.new && mv ~/.local/bin/kvmdeck.new ~/.local/bin/kvmdeck && ~/.local/bin/kvmdeck update && ~/.local/bin/kvmdeck --version
 ```
+
+That fetches test build 0.1.1-dev and has it update itself, so you end on the newest test build whatever
+it is by then. There is no finished release with the window yet: the release page's "latest" is 0.0.1, an
+early build that can only type and press keys.
 
 (It fetches the build beside the old one and then swaps the name, so it works even while kvmdeck is
 running. A window that is open keeps the old build until you close it and open it again.)
@@ -146,5 +150,3 @@ dash in it is a test build: copies of a test build follow it, and copies of a re
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
-
-kvmdeck is an independent project. It is not made or endorsed by GL.iNet or by PiKVM.
