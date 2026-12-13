@@ -13,6 +13,9 @@ you get a web page. kvmdeck is a small native program that talks to the KVM's ow
   another. The title bar says which you have, how many pictures a second, how many megabits a second, and
   why a better way is not in use. See [ROADMAP.md](ROADMAP.md).
 - **If the connection drops, the window stays** and gets it back by itself.
+- **If the far computer sends no picture** (its screen is asleep, off, or unplugged), the window says so in
+  its title and in the terminal, stays dark, and shows the picture when it comes back. A key pressed in the
+  window may wake a sleeping screen; Shift is a safe one. kvmdeck presses nothing by itself.
 - **Close the KVM's own web page while you use kvmdeck.** On a GL.iNet KVM the two want the video set up
   differently, and each switches it when it starts.
 - **How far it is proven:** the tests run the real program, window included, against a stand-in KVM server.
@@ -62,7 +65,9 @@ kvmdeck cert HOST           # which certificate the KVM presents
 kvmdeck --help
 ```
 
-`HOST` is the KVM's name or address on your network, like `192.168.1.50`.
+`HOST` is the KVM's name or address on your network, like `192.168.1.50`. One sign-in does for all of a
+KVM's names: under a name or address you have not used before, kvmdeck knows the KVM by its certificate and
+uses the sign-in it has.
 
 - **Signing in:** the user is `admin`, as on the KVM's own web page, and the password is the one you type
   there. If your KVM asks for a 6-digit code, type it right after the password, with no space.

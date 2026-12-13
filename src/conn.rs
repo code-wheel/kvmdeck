@@ -25,6 +25,20 @@ use crate::keys::{message, Step};
 /// How every "you are no longer signed in" message begins.
 pub const SIGNED_OUT: &str = "the sign-in has run out";
 
+/// How every "the far computer is sending the KVM no picture" message begins, and the reasons there can be.
+pub const NO_SIGNAL: &str = "the far computer sends no picture";
+pub const NO_SIGNAL_WHY: &str = "the far computer sends no picture: its screen is asleep, off, or unplugged";
+
+/// What a KVM's account of its video (`/api/streamer`) says about the picture coming in from the far
+/// computer: true when it plainly says there is none. A real Comet whose far screen was asleep said
+/// `"source": {"online": false, "real_resolution": "no_signal", "resolution": {"height": 0, "width": 0}}`,
+/// and every way of getting the picture was up and had nothing to give.
+/// A KVM that does not say, or whose video program is not running, counts as not known to be without one.
+pub fn no_signal(state: &serde_json::Value) -> bool {
+    let source = &state["result"]["streamer"]["source"];
+    source["online"] == false || source["real_resolution"] == "no_signal"
+}
+
 type Fingerprint = [u8; 32];
 pub type Channel = WebSocket<StreamOwned<ClientConnection, TcpStream>>;
 
@@ -82,14 +96,44 @@ fn unhex(text: &str) -> Option<Fingerprint> {
 
 /// What we keep for one KVM: its certificate's fingerprint and our session token. Never the password.
 pub struct Kvm {
+    /// Where to reach it: the name or address as typed.
     pub host: String,
+    /// The name its sign-in is kept under. That is `host`, unless this KVM was signed in to under another
+    /// name and was recognised here by its certificate.
+    filed: String,
+    /// For a KVM with no sign-in while others have one: a line about those, to go with "not known yet".
+    others: String,
     dir: PathBuf,
     verifier: Arc<Pinned>,
     tls: Arc<ClientConfig>,
     agent: ureq::Agent,
 }
 
+/// The sign-ins kept under other names: each name and its KVM's certificate.
+/// A name that still has its token comes before one that does not, so the same one is chosen every time.
+fn other_sign_ins(dir: &std::path::Path) -> Vec<(String, Fingerprint)> {
+    let mut found: Vec<(String, Fingerprint)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name().to_str()?.strip_suffix(".cert")?.to_string();
+            Some((name, unhex(&fs::read_to_string(file.path()).ok()?)?))
+        })
+        .collect();
+    found.sort_by_key(|(name, _)| (!dir.join(format!("{name}.token")).exists(), name.clone()));
+    found
+}
+
 impl Kvm {
+    /// The KVM at `host`, with whatever is kept for it.
+    ///
+    /// A sign-in belongs to the KVM, not to the name typed: one KVM can be reached by a short name, a long
+    /// name and an address. So when nothing is kept under this name but there are sign-ins under others,
+    /// we look at the certificate the KVM here presents. If it is one of those (and the KVM proves it holds
+    /// that certificate's key, as on every connection), it is that KVM and its sign-in is used, on
+    /// connections that accept that certificate only. Looking sends no password, no token and no key.
+    /// With no sign-in kept at all there is nothing to compare with, and nothing is sent.
     pub fn open(host: &str) -> Result<Kvm, String> {
         if host.is_empty() || !host.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c)) {
             return Err(format!("{host:?} does not look like a host name or address"));
@@ -100,7 +144,35 @@ impl Kvm {
             .ok_or("no HOME to keep settings in")?;
         let dir = base.join("kvmdeck");
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
-        let want = fs::read_to_string(dir.join(format!("{host}.cert"))).ok().and_then(|t| unhex(&t));
+        if let Some(want) = fs::read_to_string(dir.join(format!("{host}.cert"))).ok().and_then(|t| unhex(&t)) {
+            return Kvm::with(host, host, Some(want), dir);
+        }
+        let others = other_sign_ins(&dir);
+        let mut kvm = Kvm::with(host, host, None, dir.clone())?;
+        if others.is_empty() {
+            return Ok(kvm);
+        }
+        let names = others.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        match kvm.present_certificate() {
+            Ok(seen) => match others.iter().find(|(_, known)| hex(known) == seen) {
+                Some((name, known)) => {
+                    eprintln!("kvmdeck: {host} is the KVM you signed in to as {name} (it presents the same certificate): using that sign-in");
+                    Kvm::with(host, name, Some(*known), dir)
+                }
+                None => {
+                    kvm.others = format!("\n  (You have a sign-in for {names}. {host} presents a different certificate, so it is not the same KVM.)");
+                    Ok(kvm)
+                }
+            },
+            Err(_) => {
+                kvm.others = format!("\n  (You have a sign-in for {names}. {host} could not be reached to see whether it is the same KVM.)");
+                Ok(kvm)
+            }
+        }
+    }
+
+    /// `host`: where to reach it. `filed`: the name its sign-in is kept under. `want`: the only certificate to accept.
+    fn with(host: &str, filed: &str, want: Option<Fingerprint>, dir: PathBuf) -> Result<Kvm, String> {
         // ring is marked deprecated in rustls only for lacking post-quantum key exchange, which this KVM does not offer.
         // It builds with no C toolchain. ROADMAP.md lists the move to the newer provider.
         #[allow(deprecated)]
@@ -115,11 +187,16 @@ impl Kvm {
         let tls = Arc::new(tls);
         // One agent for the life of the program, so requests share a connection and its handshake.
         let agent = ureq::AgentBuilder::new().tls_config(tls.clone()).timeout(Duration::from_secs(10)).build();
-        Ok(Kvm { host: host.to_string(), dir, verifier, tls, agent })
+        Ok(Kvm { host: host.to_string(), filed: filed.to_string(), others: String::new(), dir, verifier, tls, agent })
     }
 
     pub fn knows_certificate(&self) -> bool {
         self.verifier.want.is_some()
+    }
+
+    /// What to say when asked to use a KVM that has no sign-in.
+    pub fn not_known(&self) -> String {
+        format!("{0} is not known yet. Run: kvmdeck login {0}{1}", self.host, self.others)
     }
 
     /// The certificate seen on the last connection, as a fingerprint to show.
@@ -129,7 +206,7 @@ impl Kvm {
 
     pub fn remember_certificate(&self) -> Result<(), String> {
         let seen = self.seen_certificate().ok_or("no certificate seen yet")?;
-        self.keep(&format!("{}.cert", self.host), &seen)
+        self.keep(&format!("{}.cert", self.filed), &seen)
     }
 
     fn keep(&self, name: &str, text: &str) -> Result<(), String> {
@@ -146,23 +223,23 @@ impl Kvm {
 
     /// How to start the clipboard helper on the computer behind this KVM, if that has been set up.
     pub fn clipboard(&self) -> Option<String> {
-        fs::read_to_string(self.dir.join(format!("{}.clipboard", self.host))).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+        fs::read_to_string(self.dir.join(format!("{}.clipboard", self.filed))).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
     }
 
     /// Remember (or, with None, forget) how to start the clipboard helper for this KVM.
     pub fn set_clipboard(&self, command: Option<&str>) -> Result<(), String> {
         match command {
-            Some(command) => self.keep(&format!("{}.clipboard", self.host), command),
+            Some(command) => self.keep(&format!("{}.clipboard", self.filed), command),
             None => {
-                fs::remove_file(self.dir.join(format!("{}.clipboard", self.host))).ok();
+                fs::remove_file(self.dir.join(format!("{}.clipboard", self.filed))).ok();
                 Ok(())
             }
         }
     }
 
     fn token(&self) -> Result<String, String> {
-        let text = fs::read_to_string(self.dir.join(format!("{}.token", self.host)))
-            .map_err(|_| format!("not signed in to {0}. Run: kvmdeck login {0}", self.host))?;
+        let text = fs::read_to_string(self.dir.join(format!("{}.token", self.filed)))
+            .map_err(|_| format!("not signed in to {0}. Run: kvmdeck login {0}{1}", self.host, self.others))?;
         Ok(text.trim().to_string())
     }
 
@@ -206,7 +283,7 @@ impl Kvm {
             return Err("this KVM asks for a second sign-in step, which kvmdeck cannot do yet".into());
         }
         let token = result["token"].as_str().ok_or("the sign-in answer held no token")?;
-        self.keep(&format!("{}.token", self.host), token)
+        self.keep(&format!("{}.token", self.filed), token)
     }
 
     /// Put a GL.iNet KVM into the state where the standard video routes work. Two things, both read in its
@@ -259,8 +336,7 @@ impl Kvm {
     /// there over ssh, into kvmdeck's own settings folder. The password is not involved; we never had it.
     pub fn share_login(&self, target: &str) -> Result<(), String> {
         let target = crate::share::ssh_address(target)?;
-        let cert =
-            fs::read_to_string(self.dir.join(format!("{}.cert", self.host))).map_err(|_| format!("{0} is not known yet. Run: kvmdeck login {0}", self.host))?;
+        let cert = fs::read_to_string(self.dir.join(format!("{}.cert", self.filed))).map_err(|_| self.not_known())?;
         let token = self.token()?;
         let plain = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric());
         if !plain(cert.trim()) || !plain(&token) || self.host.contains(['[', ']']) {
@@ -294,11 +370,17 @@ impl Kvm {
         let url = format!("https://{}/api/streamer", self.host);
         let reply = match self.agent().get(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
             Ok(reply) => reply,
+            Err(ureq::Error::Status(401 | 403, _)) => return Err(format!("{SIGNED_OUT}. Run: kvmdeck login {}", self.host)),
             Err(ureq::Error::Status(code, _)) => return Err(format!("the KVM answered {code} when asked about its video")),
             Err(e) => return Err(format!("cannot reach {}: {e}", self.host)),
         };
         let text = reply.into_string().map_err(|e| format!("cannot read what the KVM says about its video: {e}"))?;
         serde_json::from_str(&text).map_err(|_| "what the KVM says about its video is not JSON".to_string())
+    }
+
+    /// Does the KVM say, right now, that the far computer is sending it no picture?
+    pub fn far_computer_silent(&self) -> Result<bool, String> {
+        self.streamer_state().map(|state| no_signal(&state))
     }
 
     /// The KVM's live picture: one JPEG after another over one long connection.
@@ -345,8 +427,15 @@ impl Kvm {
     fn socket(&self, path: &str) -> Result<Channel, String> {
         let token = self.token()?;
         let address = if self.host.contains(':') { self.host.clone() } else { format!("{}:443", self.host) };
-        let to = address.to_socket_addrs().ok().and_then(|mut found| found.next()).ok_or(format!("cannot find {}", self.host))?;
-        let tcp = TcpStream::connect_timeout(&to, Duration::from_secs(5)).map_err(|e| format!("cannot reach {}: {e}", self.host))?;
+        // A name can stand for several addresses (an old and a new kind, say), and not all need be reachable.
+        let mut tcp = Err(format!("cannot find {}", self.host));
+        for to in address.to_socket_addrs().into_iter().flatten() {
+            tcp = TcpStream::connect_timeout(&to, Duration::from_secs(5)).map_err(|e| format!("cannot reach {}: {e}", self.host));
+            if tcp.is_ok() {
+                break;
+            }
+        }
+        let tcp = tcp?;
         tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
         tcp.set_nodelay(true).ok();
         let name = ServerName::try_from(self.host.split(':').next().unwrap_or(&self.host).to_string()).map_err(|e| e.to_string())?;
@@ -452,6 +541,12 @@ impl Video {
                 Err(e) => return Err(format!("the KVM's video stopped: {e}")),
             }
         }
+    }
+
+    /// Whether the KVM is answering on this route. After a quiet second one "are you there" is always still
+    /// out, the one just sent; more than that, and it has left one unanswered.
+    pub fn is_answering(&self) -> bool {
+        self.unanswered <= 1
     }
 
     /// Ask for a key frame: a frame that can be shown without the ones before it.
@@ -602,6 +697,18 @@ mod tests {
         assert!(next_part(&mut too_long).is_err());
         let mut cut_short: &[u8] = b"--b\r\nContent-Length: 10\r\n\r\nABC";
         assert!(next_part(&mut cut_short).unwrap_err().contains("part-way"));
+    }
+
+    #[test]
+    fn only_a_kvm_that_plainly_says_so_counts_as_getting_no_picture() {
+        let state = |source: &str| serde_json::from_str::<serde_json::Value>(&format!(r#"{{"ok":true,"result":{{"streamer":{source}}}}}"#)).unwrap();
+        // What a real Comet said with the far screen asleep.
+        assert!(no_signal(&state(r#"{"source":{"online":false,"real_resolution":"no_signal","resolution":{"height":0,"width":0}}}"#)));
+        assert!(no_signal(&state(r#"{"source":{"online":false,"resolution":{"height":720,"width":1280}}}"#)), "a PiKVM says it with online alone");
+        assert!(!no_signal(&state(r#"{"source":{"online":true,"resolution":{"height":1080,"width":1920}}}"#)));
+        assert!(!no_signal(&state("null")), "a video program that is not running says nothing about the far computer");
+        assert!(!no_signal(&state(r#"{"h264":{"online":true}}"#)), "a KVM that does not say is not taken to have none");
+        assert!(!no_signal(&serde_json::Value::Null));
     }
 
     #[test]

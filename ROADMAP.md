@@ -51,6 +51,12 @@ data on that: it counts keys never let go.
   before a password or a key is sent. No "ignore certificate errors" switch.
 - **The password is never kept.** Sign-in asks for it without echo (or reads it from standard input for
   scripts) and keeps the session token only (`~/.config/kvmdeck/HOST.token`, mode 600, folder mode 700).
+- **A sign-in belongs to the KVM, not to the name typed.** One KVM can have a short name, a long name and an
+  address. Under a name with nothing kept, kvmdeck looks at the certificate presented there (sending no
+  password, token or key). If it is one remembered under another name, and the KVM proves it holds that
+  certificate's key, that sign-in is used, on connections that accept that certificate only. Nothing new is
+  kept. Signing in under the second name renews the one sign-in. With no sign-in kept at all, nothing is
+  sent.
 - **Keys are sent as the server's JSON events,** the form PiKVM documents.
 - **A character we cannot type stops the whole text.** Nothing is dropped silently.
 - **No key is left down.** Stopped part-way (Ctrl+C, or asked to end), kvmdeck lets go of what it holds.
@@ -65,17 +71,19 @@ data on that: it counts keys never let go.
 
 ## Tests
 
-- `cargo test`: 26 unit tests, and 16 end-to-end tests that run the real program against a stand-in KVM
+- `cargo test`: 38 unit tests, and 27 end-to-end tests that run the real program against a stand-in KVM
   server on the same machine over real TLS, HTTP and WebSocket (`tests/e2e.rs`). No device needed.
 - `e2e/view-test.sh`: the window, end to end, on private hidden screens (Xvfb). Real key presses, mouse
   moves and clicks go into the real window; the stand-in writes down what reaches it; a screenshot checks
-  the picture; a second private screen stands in for the far computer's desktop. Seven tests. They cover:
+  the picture; a second private screen stands in for the far computer's desktop. Fourteen tests. They cover:
   the live picture, and stills when a KVM has no live picture; a plain key, a held key (one press, not
   many), Shift around a key; the mouse at the middle, the corners and off-centre points, a click, the
   wheel; keys and buttons let go when another window takes the keyboard; a key already down when the
   keyboard comes back; closing with a key held; a stop from outside; a sign-in that ran out; a dropped
-  connection that comes back, with nothing typed before or during the drop turning up after it; and the
-  shared clipboard both ways, remembered, switched off, and failing without taking the window down.
+  connection that comes back, with nothing typed before or during the drop turning up after it; the
+  shared clipboard both ways, remembered, switched off, and failing without taking the window down; and a
+  far computer that sends no picture, at the start (said so, and a key pressed in the window wakes it) and
+  part-way (said so, the window goes dark, and the picture comes back by the same way).
 - **Do the tests catch real faults?** We put 38 deliberate faults into the client one at a time. Each made
   a test fail. A few slipped through at first; the tests were tightened until they did not.
 - **Are the tests steady?** One was not: it failed about one run in three when the machine was busy. The
@@ -122,6 +130,14 @@ data on that: it counts keys never let go.
    page while kvmdeck is in use. A way that connects and shows nothing for 10 seconds is given up on,
    with what was seen. `--picture jpeg` or
    `--picture stills` holds the window to a plainer way by hand.
+   **When the far computer sends the KVM no picture** (its screen asleep, off, or unplugged), every one of
+   these ways is up and has nothing to give. That happened on a real Comet: the report showed
+   `source: {"online":false,"real_resolution":"no_signal"}`, no frames, 502 for the run of JPEGs and no
+   stills, and the window was blank with no reason. Now the window asks the KVM, says so in its title and
+   in the terminal, goes dark, and waits, giving up on no way of getting the picture. When the picture is
+   back it carries on by the way it was using. `kvmdeck report` ends with the same plain line. Nothing is
+   pressed on the far computer to find out or to wake it: a key pressed in the window does that.
+   *Built against the stand-in server, from that one real report. Not yet seen on a real Comet.*
 4. **Staying connected.** *Built against the stand-in server.* When the live channel drops, the window stays,
    says so in its title, and opens a new session by itself. What was held before the drop is forgotten
    (the server lets go of it when a session ends) and what is typed during it is thrown away.
@@ -149,3 +165,8 @@ data on that: it counts keys never let go.
   real device. A wheel click made by a test tool arrives as two steps; a real wheel should arrive as one.
 - Keys the desktop keeps for itself (Alt+Tab, Super) cannot be typed into the window. From a terminal:
   `kvmdeck key HOST AltLeft+Tab`.
+- "The far computer sends no picture" is only said when the KVM's standard video program says it. Held to
+  `--picture stills` from the start, a GL.iNet KVM stays on its own video and says nothing about what comes
+  in: the window then says "the KVM has no picture right now", as before.
+- Whether a real Comet's run of JPEGs ends or just goes quiet when the far screen goes off part-way is not
+  known. If it goes quiet, the window takes up to 10 seconds to say so on that way.

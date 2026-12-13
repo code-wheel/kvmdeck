@@ -159,6 +159,8 @@ struct Newest {
 enum Live {
     Stopped,
     SignedOut(String),
+    /// The KVM says the far computer is sending it no picture. No way of getting the picture is at fault.
+    NoSignal,
     /// `none_here`: the KVM plainly has no live picture to give, so there is no point asking again.
     Broke {
         showed_pictures: bool,
@@ -225,7 +227,15 @@ fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
         }
         let frame = match video.next_frame() {
             Ok(Some((_, frame))) => frame,
-            Ok(None) => continue, // a quiet second
+            Ok(None) => {
+                // A quiet second. A screen that is not changing sends nothing, and neither does a far computer
+                // whose screen has gone to sleep or been switched off. The KVM knows which it is. (Asked only
+                // while it answers on this route: one that has gone dead must not be kept waiting on that.)
+                if video.is_answering() && kvm.far_computer_silent() == Ok(true) {
+                    return Live::NoSignal;
+                }
+                continue;
+            }
             Err(why) => return Live::Broke { showed_pictures, none_here: false, why },
         };
         bytes += frame.len();
@@ -324,6 +334,58 @@ fn show_live(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
     }
 }
 
+/// What came of asking the KVM whether the far computer is sending it a picture.
+enum Signal {
+    /// The KVM does not say there is none: whatever is wrong is something else.
+    There,
+    /// There was none, the window said so, and now there is one again.
+    Back,
+    /// The window closed, or the sign-in ran out, while waiting for one.
+    Over,
+}
+
+/// If the KVM says the far computer is sending it no picture (its screen is asleep, off, or unplugged), says
+/// so in the window and the terminal and waits here until a picture comes again. Nothing is sent to the far
+/// computer to find this out or to wake it: that is left to the person at the window.
+///
+/// `source`: the way of getting the picture that was in use, for the window to go on naming.
+fn wait_for_signal(kvm: &Kvm, publish: &Publish, source: &'static str, wake: &EventLoopProxy<Wake>, stop: &AtomicBool) -> Signal {
+    let (mut looks_without, mut said) = (0, false);
+    while !stop.load(Ordering::SeqCst) {
+        match kvm.far_computer_silent() {
+            Ok(true) => {
+                looks_without += 1;
+                // Said at the second look: a video program that is only just starting may report no picture
+                // for a moment.
+                if looks_without == 2 {
+                    said = true;
+                    let why = format!("{}. A key pressed here may wake it (Shift is a safe one)", conn::NO_SIGNAL_WHY);
+                    eprintln!("kvmdeck: {why}");
+                    if !publish(Err(why), source, 0) {
+                        return Signal::Over;
+                    }
+                }
+            }
+            Ok(false) if said => {
+                eprintln!("kvmdeck: the far computer sends a picture again");
+                return Signal::Back;
+            }
+            Ok(false) => return Signal::There,
+            Err(why) if why.starts_with(conn::SIGNED_OUT) => {
+                wake.send_event(Wake::Lost(why)).ok();
+                return Signal::Over;
+            }
+            // The KVM cannot be asked just now. Once the window has said "no picture" it goes on waiting (a
+            // connection that dropped is the live channel's to report and to get back); before that, it is
+            // not for this to explain.
+            Err(_) if said => {}
+            Err(_) => return Signal::There,
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Signal::Over
+}
+
 /// Keeps the window's picture fresh. First choice is the KVM's live picture. A KVM that has none, or whose
 /// live picture never starts, is asked for one still after another instead.
 ///
@@ -355,12 +417,23 @@ fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProx
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            match show(&kvm, &publish, &stop) {
+            let ended = show(&kvm, &publish, &stop);
+            if matches!(ended, Live::NoSignal | Live::Broke { .. }) {
+                // A far computer that sends the KVM nothing is no fault of this way of getting the picture.
+                // Say so, wait for its picture, and then try this same way again with nothing held against it.
+                match wait_for_signal(&kvm, &publish, name, &wake, &stop) {
+                    Signal::Over => return,
+                    Signal::Back => continue,
+                    Signal::There => {}
+                }
+            }
+            match ended {
                 Live::Stopped => return,
                 Live::SignedOut(why) => {
                     wake.send_event(Wake::Lost(why)).ok();
                     return;
                 }
+                Live::NoSignal => {} // it was only for a moment: carry on
                 Live::Broke { showed_pictures, none_here, why } => {
                     tries_with_no_picture = if showed_pictures {
                         0
@@ -394,6 +467,12 @@ fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProx
             if why.starts_with(conn::SIGNED_OUT) {
                 wake.send_event(Wake::Lost(why.clone())).ok();
                 return;
+            }
+            // No still to show. If that is because the far computer sends the KVM nothing, say that.
+            match wait_for_signal(&kvm, &publish, "stills", &wake, &stop) {
+                Signal::Over => return,
+                Signal::Back => continue,
+                Signal::There => {}
             }
         }
         if !publish(still, "stills", bytes) {
@@ -467,6 +546,7 @@ impl App {
     fn retitle(&self) {
         let Some(window) = &self.window else { return };
         let picture = match (&self.frame, &self.trouble) {
+            (_, Some(why)) if why.starts_with(conn::NO_SIGNAL) => why.clone(),
             (_, Some(why)) => format!("no picture: {why}"),
             (Some(frame), None) => {
                 let why_not_better = if self.given_up.is_empty() { String::new() } else { format!(" ({})", self.given_up.join("; ")) };
@@ -604,6 +684,11 @@ impl ApplicationHandler<Wake> for App {
                     self.frame = Some(frame);
                     self.pictures += 1;
                 }
+                if self.trouble.as_deref().is_some_and(|why| why.starts_with(conn::NO_SIGNAL)) {
+                    // What is drawn is no longer the far screen. Better a dark window that says why than a
+                    // picture that looks alive and is not. (That goes for one that came just before the news.)
+                    self.frame = None;
+                }
                 if self.since.elapsed() >= Duration::from_secs(1) {
                     let seconds = self.since.elapsed().as_secs_f64();
                     self.megabits = std::mem::take(&mut self.bytes) as f64 * 8.0 / 1e6 / seconds;
@@ -717,12 +802,11 @@ impl ApplicationHandler<Wake> for App {
 ///
 /// `clipboard`: the command that starts the clipboard helper on the far computer, when sharing is set up.
 /// `skip_ways`: how many of the better ways of getting the picture to leave untried (0: none).
-pub fn run(host: &str, clipboard: Option<String>, skip_ways: usize) -> Result<(), String> {
-    let kvm = Kvm::open(host)?;
+pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize) -> Result<(), String> {
     if !kvm.knows_certificate() {
-        return Err(format!("{host} is not known yet. Run: kvmdeck login {host}"));
+        return Err(kvm.not_known());
     }
-    let kvm = Arc::new(kvm);
+    let (host, kvm) = (kvm.host.clone(), Arc::new(kvm));
     let (socket, _) = kvm.channel(true)?;
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| format!("cannot open a window here: {e}"))?;
     let (todo, waiting) = mpsc::channel();
@@ -735,7 +819,7 @@ pub fn run(host: &str, clipboard: Option<String>, skip_ways: usize) -> Result<()
     std::thread::spawn(move || fetch_pictures(kvm, for_pictures, wake, stop_pictures, skip_ways));
 
     let mut app = App {
-        host: host.to_string(),
+        host,
         todo: Some(todo),
         shared,
         window: None,
