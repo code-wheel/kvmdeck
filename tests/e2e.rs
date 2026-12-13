@@ -2,239 +2,14 @@
 //! over real TLS, HTTP and WebSocket. The stand-in answers the way the Comet's open server code does
 //! (sign-in, the check, the live channel), and writes down everything the client sends it.
 
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use sha2::{Digest, Sha256};
-use tungstenite::protocol::Role;
-use tungstenite::{Message, WebSocket};
-
-const PASSWORD: &str = "correct horse & 100%";
-const TOKEN: &str = "5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e";
-
-#[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Normal,
-    TwoStep,
-    TooManyTries,
-}
-
-/// Everything the stand-in server saw.
-#[derive(Default)]
-struct Seen {
-    connections: usize,
-    logins: Vec<(String, String)>,
-    events: Vec<(Instant, String, bool)>,
-    session_closed_at: Option<Instant>,
-}
-
-struct Fake {
-    port: u16,
-    fingerprint: String,
-    seen: Arc<Mutex<Seen>>,
-    token_good: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Fake {
-    fn start(mode: Mode) -> Fake {
-        Fake::start_on(0, mode)
-    }
-
-    /// A new server with a NEW certificate, on the given port (0: any free one).
-    fn start_on(port: u16, mode: Mode) -> Fake {
-        let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
-        let cert = made.cert.der().clone();
-        let fingerprint: String = Sha256::digest(cert.as_ref()).iter().map(|b| format!("{b:02x}")).collect();
-        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(made.key_pair.serialize_der().into());
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = Arc::new(
-            rustls::ServerConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .unwrap(),
-        );
-        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (seen, token_good, stop) = (Arc::new(Mutex::new(Seen::default())), Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
-        let (seen2, good2, stop2) = (seen.clone(), token_good.clone(), stop.clone());
-        let thread = std::thread::spawn(move || {
-            while !stop2.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        stream.set_nonblocking(false).unwrap();
-                        seen2.lock().unwrap().connections += 1;
-                        let (tls, seen, good) = (tls.clone(), seen2.clone(), good2.clone());
-                        std::thread::spawn(move || serve(stream, tls, seen, good, mode));
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
-                }
-            }
-        });
-        Fake { port, fingerprint, seen, token_good, stop, thread: Some(thread) }
-    }
-
-    fn host(&self) -> String {
-        format!("127.0.0.1:{}", self.port)
-    }
-
-    /// The key events seen so far, in order, without their times.
-    fn events(&self) -> Vec<(String, bool)> {
-        self.seen.lock().unwrap().events.iter().map(|(_, key, state)| (key.clone(), *state)).collect()
-    }
-}
-
-impl Drop for Fake {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(thread) = self.thread.take() {
-            thread.join().ok();
-        }
-    }
-}
-
-fn unform(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' if i + 2 < bytes.len() => {
-                out.push(u8::from_str_radix(&text[i + 1..i + 3], 16).unwrap());
-                i += 2;
-            }
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    String::from_utf8(out).unwrap()
-}
-
-fn answer(stream: &mut impl Write, status: &str, body: &str) {
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok();
-    stream.flush().ok();
-}
-
-fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<Seen>>, token_good: Arc<AtomicBool>, mode: Mode) {
-    stream.set_read_timeout(Some(Duration::from_secs(20))).ok();
-    let mut s = rustls::StreamOwned::new(rustls::ServerConnection::new(tls).unwrap(), stream);
-    let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
-    while !head.ends_with(b"\r\n\r\n") {
-        match s.read(&mut byte) {
-            Ok(1) => head.push(byte[0]),
-            _ => return,
-        }
-    }
-    let head = String::from_utf8_lossy(&head).to_string();
-    let first = head.lines().next().unwrap_or("").to_string();
-    let header =
-        |name: &str| head.lines().find_map(|line| line.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
-    let signed_in = token_good.load(Ordering::SeqCst) && header("cookie").as_deref() == Some(&format!("auth_token={TOKEN}"));
-
-    if first.starts_with("POST /api/auth/login ") {
-        let mut body = vec![0u8; header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0)];
-        s.read_exact(&mut body).ok();
-        let form: Vec<(String, String)> =
-            String::from_utf8_lossy(&body).split('&').filter_map(|pair| pair.split_once('=')).map(|(k, v)| (unform(k), unform(v))).collect();
-        let field = |name: &str| form.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_default();
-        seen.lock().unwrap().logins.push((field("user"), field("passwd")));
-        match mode {
-            Mode::TooManyTries => answer(&mut s, "429 Too Many Requests", r#"{"ok": false, "result": {"error": "RateLimitError"}}"#),
-            _ if field("user") != "admin" || field("passwd") != PASSWORD => {
-                answer(&mut s, "403 Forbidden", r#"{"ok": false, "result": {"error": "ForbiddenError"}}"#)
-            }
-            Mode::TwoStep => answer(&mut s, "200 OK", r#"{"ok": true, "result": {"two_step_required": true, "two_step_token": "x", "expires_in": 60}}"#),
-            Mode::Normal => answer(&mut s, "200 OK", &format!(r#"{{"ok": true, "result": {{"token": "{TOKEN}", "failed_since_last_success": 0}}}}"#)),
-        }
-    } else if first.starts_with("GET /api/auth/check ") {
-        if signed_in {
-            answer(&mut s, "200 OK", r#"{"ok": true, "result": {}}"#)
-        } else {
-            answer(
-                &mut s,
-                if header("cookie").is_some() { "403 Forbidden" } else { "401 Unauthorized" },
-                r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#,
-            )
-        }
-    } else if first.starts_with("GET /api/ws") {
-        if !signed_in {
-            return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
-        }
-        let accept = tungstenite::handshake::derive_accept_key(header("sec-websocket-key").unwrap_or_default().as_bytes());
-        write!(s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").ok();
-        s.flush().ok();
-        let mut ws = WebSocket::from_raw_socket(s, Role::Server, None);
-        // Like the real server: some state first, then the "loop" event that says it is ready for events.
-        ws.send(Message::Text(r#"{"event_type": "hid", "event": {"online": true}}"#.into())).ok();
-        ws.send(Message::Text(r#"{"event_type": "loop", "event": {"version": {"major": 4, "minor": 16}}}"#.into())).ok();
-        loop {
-            match ws.read() {
-                Ok(Message::Text(text)) => {
-                    let event: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    assert_eq!(event["event_type"], "key", "the client sent something that is not a key event: {text}");
-                    seen.lock().unwrap().events.push((
-                        Instant::now(),
-                        event["event"]["key"].as_str().unwrap().to_string(),
-                        event["event"]["state"].as_bool().unwrap(),
-                    ));
-                }
-                Ok(Message::Close(_)) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-        seen.lock().unwrap().session_closed_at = Some(Instant::now());
-    } else {
-        answer(&mut s, "404 Not Found", r#"{"ok": false}"#);
-    }
-}
-
-/// A fresh, empty settings folder for one test.
-fn settings() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("settings-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
-    std::fs::remove_dir_all(&dir).ok();
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// Run the real program. Returns its exit code and everything it printed.
-fn kvmdeck(settings: &Path, args: &[&str], stdin: Option<&str>) -> (i32, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kvmdeck"))
-        .args(args)
-        .env("XDG_CONFIG_HOME", settings)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    if let Some(text) = stdin {
-        child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
-    }
-    drop(child.stdin.take());
-    let out = child.wait_with_output().unwrap();
-    (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
-}
-
-fn sign_in(fake: &Fake, settings: &Path) {
-    let (code, said) = kvmdeck(settings, &["login", &fake.host(), "--password-stdin"], Some(&format!("{PASSWORD}\n")));
-    assert_eq!(code, 0, "sign-in failed: {said}");
-}
-
-fn pairs(list: &[(&str, bool)]) -> Vec<(String, bool)> {
-    list.iter().map(|(key, state)| (key.to_string(), *state)).collect()
-}
+use common::*;
 
 #[test]
 fn the_first_sign_in_remembers_the_certificate_and_keeps_the_token_but_never_the_password() {
@@ -307,7 +82,7 @@ fn a_wrong_password_keeps_nothing() {
     let (fake, dir) = (Fake::start(Mode::Normal), settings());
     let (code, said) = kvmdeck(&dir, &["login", &fake.host(), "--password-stdin"], Some("not the password\n"));
     assert_eq!(code, 1);
-    assert!(said.contains("refused that user and password"), "{said}");
+    assert!(said.contains("refused that password for the user \"admin\"") && said.contains("own web page") && said.contains("--show-password"), "{said}");
     assert_eq!(std::fs::read_dir(dir.join("kvmdeck")).unwrap().count(), 0, "something was kept after a refused sign-in");
     let (code, said) = kvmdeck(&dir, &["type", &fake.host(), "a"], None);
     assert_eq!(code, 1, "{said}");
@@ -342,22 +117,22 @@ fn a_token_that_went_bad_sends_nothing_and_says_to_sign_in_again() {
 
 #[test]
 fn a_changed_certificate_is_refused_before_anything_is_sent_even_the_password() {
-    let dir = settings();
-    let first = Fake::start(Mode::Normal);
-    let port = first.port;
-    sign_in(&first, &dir);
-    drop(first);
+    let (mut fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let remembered = fake.fingerprint.clone();
     // Something else now answers at the same address, with another certificate.
-    let other = Fake::start_on(port, Mode::Normal);
+    fake.become_an_impostor();
+    assert_ne!(fake.fingerprint, remembered);
     for (args, stdin) in
         [(vec!["type", "HOST", "a"], None), (vec!["check", "HOST"], None), (vec!["login", "HOST", "--password-stdin"], Some(format!("{PASSWORD}\n")))]
     {
-        let args: Vec<String> = args.iter().map(|a| a.replace("HOST", &other.host())).collect();
+        let args: Vec<String> = args.iter().map(|a| a.replace("HOST", &fake.host())).collect();
         let (code, said) = kvmdeck(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), stdin.as_deref());
         assert_eq!(code, 1, "{said}");
         assert!(said.contains("not the one remembered"), "{said}");
     }
-    let seen = other.seen.lock().unwrap();
+    let seen = fake.seen.lock().unwrap();
+    assert!(seen.connections >= 3, "it should have tried to connect each time");
     assert!(seen.logins.is_empty(), "the password was sent to a server with the wrong certificate");
     assert!(seen.events.is_empty());
 }
@@ -427,4 +202,278 @@ fn stopping_part_way_lets_go_of_the_key_it_was_holding() {
     assert_eq!(out.status.code(), Some(130));
     assert!(String::from_utf8_lossy(&out.stdout).contains("let go of every key"), "{}", String::from_utf8_lossy(&out.stdout));
     assert_eq!(fake.events(), pairs(&[("KeyA", true), ("KeyA", false)]), "KeyA must be released and KeyB never pressed");
+}
+
+#[test]
+fn the_password_can_be_shown_as_it_is_typed() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    let (code, said) = kvmdeck(&dir, &["login", &fake.host(), "--show-password"], Some(&format!("{PASSWORD}\n")));
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("it shows as you type"), "the prompt should warn that the password will show: {said}");
+    assert_eq!(fake.seen.lock().unwrap().logins, vec![("admin".to_string(), PASSWORD.to_string())]);
+}
+
+#[test]
+fn a_six_digit_code_typed_after_the_password_goes_along_with_it() {
+    // KVMs of this family that ask for a code want it stuck to the end of the password.
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    let (code, _) = kvmdeck(&dir, &["login", &fake.host(), "--password-stdin"], Some(&format!("{PASSWORD}123456\n")));
+    assert_eq!(code, 1, "the stand-in has no code switched on, so this must be refused");
+    assert_eq!(fake.seen.lock().unwrap().logins, vec![("admin".to_string(), format!("{PASSWORD}123456"))], "the code must reach the KVM unchanged");
+}
+
+#[test]
+fn keys_joined_with_plus_are_pressed_together() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["key", &fake.host(), "ControlLeft+AltLeft+Delete", "Enter"], None);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(
+        fake.events(),
+        pairs(&[
+            ("ControlLeft", true),
+            ("AltLeft", true),
+            ("Delete", true),
+            ("Delete", false),
+            ("AltLeft", false),
+            ("ControlLeft", false),
+            ("Enter", true),
+            ("Enter", false)
+        ])
+    );
+    let (code, said) = kvmdeck(&dir, &["key", &fake.host(), "ControlLeft+Nope"], None);
+    assert_eq!(code, 1);
+    assert!(said.contains("\"Nope\""), "{said}");
+    assert_eq!(fake.events().len(), 8, "a wrong name must stop it before anything is sent");
+}
+
+#[test]
+fn a_clipboard_address_that_is_not_a_plain_ssh_address_is_refused() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["view", &fake.host(), "--clipboard", "me@far; touch /tmp/x"], None);
+    assert_eq!(code, 1);
+    assert!(said.contains("does not look like an ssh address"), "{said}");
+    assert!(!dir.join("kvmdeck").join(format!("{}.clipboard", fake.host())).exists(), "a refused address must not be remembered");
+}
+
+#[test]
+fn a_picture_way_that_does_not_exist_is_refused() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["view", &fake.host(), "--picture", "hologram"], None);
+    assert_eq!(code, 1);
+    assert!(said.contains("--picture takes h264, jpeg or stills"), "{said}");
+}
+
+#[test]
+fn the_report_says_what_the_kvms_picture_really_does() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["report", &fake.host()], None);
+    assert_eq!(code, 0, "{said}");
+    println!("{said}"); // shown with --nocapture: what a report looks like
+    for words in [
+        "KVM server 4.16",
+        "own pipeline off: 200",
+        "ask for H.264: 200",
+        "video program up after",
+        "\"video_format\":0",
+        "H.264 route: ",
+        "kind: H.264 profile ",
+        " with its header",
+        "first bytes: 00 00 ",
+        "JPEG route: ",
+        "stills: 3 of 3 in ",
+    ] {
+        assert!(said.contains(words), "the report should hold {words:?}:\n{said}");
+    }
+    let decoded: u32 = said.split("built-in decoder: ").nth(1).and_then(|rest| rest.split(' ').next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+    assert!(decoded > 20, "the built-in decoder should have read the stand-in's video:\n{said}");
+    assert!(fake.events().is_empty(), "a plain report must not type anything");
+    assert_eq!(fake.seen.lock().unwrap().dropped_for_silence, 0, "the report must keep answering the server while it is busy");
+    assert!(!said.contains("closed the live channel"), "{said}");
+}
+
+#[test]
+fn the_report_can_be_typed_on_the_far_computer_and_only_in_harmless_characters() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let (code, said) = kvmdeck(&dir, &["report", &fake.host(), "--type-it"], None);
+    assert_eq!(code, 0, "{said}");
+    // Put the far computer's keys back together into what was typed there.
+    let (mut typed, mut shift) = (String::new(), false);
+    for (key, down) in fake.events() {
+        match (key.as_str(), down) {
+            ("ShiftLeft", state) => shift = state,
+            (_, false) => {}
+            ("Enter", true) => typed.push('\n'),
+            ("Space", true) => typed.push(' '),
+            (key, true) => {
+                let plain = match key {
+                    "Minus" => '-',
+                    "Equal" => '=',
+                    "Comma" => ',',
+                    "Period" => '.',
+                    "Slash" => '/',
+                    "Semicolon" => ';',
+                    k if k.starts_with("Key") => k.chars().last().unwrap().to_ascii_lowercase(),
+                    k if k.starts_with("Digit") => k.chars().last().unwrap(),
+                    other => panic!("an unexpected key was typed: {other}"),
+                };
+                typed.push(match (plain, shift) {
+                    (';', true) => ':',
+                    (c, true) => c.to_ascii_uppercase(),
+                    (c, false) => c,
+                });
+            }
+        }
+    }
+    assert_eq!(fake.seen.lock().unwrap().dropped_for_silence, 0, "the server must not have cut the report off for silence");
+    assert!(typed.starts_with("kvmdeck-report: kvmdeck "), "{typed}");
+    assert!(typed.ends_with('\n') && typed.matches('\n').count() == 1, "one line, ended with Enter: {typed:?}");
+    assert!(typed.contains("own pipeline off: 200") && typed.contains("H.264 route: "), "{typed}");
+    assert!(typed.trim_end().chars().all(|c| c.is_ascii_alphanumeric() || " .,:/=-".contains(c)), "only harmless characters may be typed: {typed}");
+}
+
+#[test]
+fn a_long_text_is_typed_to_the_end_because_the_servers_checks_are_answered_on_the_way() {
+    // The server asks "are you there" as the typing goes and cuts off a client that does not answer.
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let text = "the quick brown fox jumps over the lazy dog ".repeat(3); // about eight seconds of typing
+    let (code, said) = kvmdeck(&dir, &["type", &fake.host(), text.trim()], None);
+    assert_eq!(code, 0, "{said}");
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.dropped_for_silence, 0, "the server cut the typing off for silence");
+    assert_eq!(seen.events.iter().filter(|(_, _, down)| *down).count(), text.trim().chars().count(), "every character must have been typed");
+}
+
+#[test]
+fn a_sign_in_can_be_passed_to_another_computer_over_ssh_without_the_password() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    // A stand-in for ssh: it runs the far command here, with another home folder as "the other computer".
+    let other_home = settings();
+    let ssh = dir.join("pretend-ssh");
+    std::fs::write(&ssh, "#!/bin/sh\nfor last; do :; done\nHOME=\"$PRETEND_FAR_HOME\" exec sh -c \"$last\"\n").unwrap();
+    std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kvmdeck"))
+        .args(["share-login", &fake.host(), "me@other-computer"])
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("KVMDECK_SSH", &ssh)
+        .env("PRETEND_FAR_HOME", &other_home)
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(!said.contains(TOKEN), "the token was printed: {said}");
+
+    // The other computer now has the certificate and the token, private to its user, and nothing else.
+    let there = other_home.join(".config/kvmdeck");
+    assert_eq!(std::fs::read_to_string(there.join(format!("{}.cert", fake.host()))).unwrap(), fake.fingerprint);
+    assert_eq!(std::fs::read_to_string(there.join(format!("{}.token", fake.host()))).unwrap(), TOKEN);
+    for file in std::fs::read_dir(&there).unwrap() {
+        assert_eq!(file.unwrap().metadata().unwrap().permissions().mode() & 0o077, 0, "a file passed on is readable by others");
+    }
+    // And it can use the KVM with them.
+    let (code, said) = kvmdeck(&other_home.join(".config"), &["check", &fake.host()], None);
+    assert_eq!((code, said.trim()), (0, "signed in"));
+    let (code, said) = kvmdeck(&other_home.join(".config"), &["key", &fake.host(), "Enter"], None);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(fake.events(), pairs(&[("Enter", true), ("Enter", false)]));
+
+    // A computer that says no is reported, not passed over.
+    std::fs::write(&ssh, "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_kvmdeck"))
+        .args(["share-login", &fake.host(), "me@other-computer"])
+        .env("XDG_CONFIG_HOME", &dir)
+        .env("KVMDECK_SSH", &ssh)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Permission denied (publickey)."), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A stand-in for the release page: says which build is newest and its checksum, and hands that build out.
+fn release_page(build: Vec<u8>, stated: String) -> String {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let at = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let base = at.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") && std::io::Read::read(&mut stream, &mut byte).unwrap_or(0) == 1 {
+                head.push(byte[0]);
+            }
+            let body = if head.starts_with(b"GET /releases") {
+                serde_json::json!([{ "tag_name": "v9.9.9", "prerelease": false, "assets": [
+                    { "name": "kvmdeck-x86_64-linux", "browser_download_url": format!("{base}/build"), "digest": format!("sha256:{stated}") }] }])
+                .to_string()
+                .into_bytes()
+            } else {
+                build.clone()
+            };
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            std::io::Write::write_all(&mut stream, head.as_bytes()).and_then(|()| std::io::Write::write_all(&mut stream, &body)).ok();
+        }
+    });
+    format!("{at}/releases")
+}
+
+fn sha256_of(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A copy of the real program in a folder of its own, as if installed there, and a run of its `update`.
+fn installed_copy() -> (std::path::PathBuf, Vec<u8>) {
+    let installed = settings().join("kvmdeck");
+    std::fs::copy(env!("CARGO_BIN_EXE_kvmdeck"), &installed).unwrap();
+    let bytes = std::fs::read(&installed).unwrap();
+    (installed, bytes)
+}
+
+fn update(installed: &std::path::Path, from: &str) -> (i32, String) {
+    let out = Command::new(installed).arg("update").env("KVMDECK_UPDATE_FROM", from).output().unwrap();
+    (out.status.code().unwrap_or(-1), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+#[test]
+fn update_fetches_the_newest_build_checks_it_and_keeps_the_old_one() {
+    let (installed, old) = installed_copy();
+    let new_build = b"#!/bin/sh\necho 'kvmdeck 9.9.9 (pretend)'\n".to_vec();
+    let (code, said) = update(&installed, &release_page(new_build.clone(), sha256_of(&new_build)));
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("updated to kvmdeck 9.9.9 (pretend)"), "{said}");
+    assert_eq!(std::fs::read(&installed).unwrap(), new_build, "the new build should be in place");
+    assert_eq!(std::fs::metadata(&installed).unwrap().permissions().mode() & 0o111, 0o111, "and it should be runnable");
+    assert_eq!(std::fs::read(installed.with_extension("previous")).unwrap(), old, "the build that was in place should be kept");
+    assert!(!installed.with_extension("new").exists(), "nothing half-done should be left behind");
+}
+
+#[test]
+fn update_changes_nothing_when_the_build_does_not_match_its_checksum_or_does_not_run() {
+    let (installed, old) = installed_copy();
+    let new_build = b"#!/bin/sh\necho 'kvmdeck 9.9.9 (pretend)'\n".to_vec();
+    let (code, said) = update(&installed, &release_page(new_build, sha256_of(b"something else")));
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("does not match the checksum"), "{said}");
+    assert_eq!(std::fs::read(&installed).unwrap(), old, "a build that fails its checksum must never be put in place");
+
+    let broken = b"#!/bin/sh\nexit 3\n".to_vec();
+    let (code, said) = update(&installed, &release_page(broken.clone(), sha256_of(&broken)));
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("does not run on this computer"), "{said}");
+    assert_eq!(std::fs::read(&installed).unwrap(), old, "a build that does not run must never be put in place");
+    assert!(!installed.with_extension("new").exists() && !installed.with_extension("previous").exists());
+}
+
+#[test]
+fn update_says_so_when_this_is_already_the_newest_build() {
+    let (installed, old) = installed_copy();
+    let (code, said) = update(&installed, &release_page(old.clone(), sha256_of(&old)));
+    assert_eq!((code, said.trim()), (0, "already the newest build"));
+    assert_eq!(std::fs::read(&installed).unwrap(), old);
 }

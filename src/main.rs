@@ -1,7 +1,13 @@
-//! kvmdeck: a native client for PiKVM-style remote KVMs. This first piece signs in and sends keys.
+//! kvmdeck: a native client for PiKVM-style remote KVMs. It signs in, sends keys, and opens a window on the far computer.
 
 mod conn;
+mod input;
 mod keys;
+mod probe;
+mod report;
+mod share;
+mod update;
+mod view;
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,24 +18,42 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
   kvmdeck login HOST [USER]     sign in (asks for the password; keeps a session token, never the password)
   kvmdeck cert HOST             show the certificate the KVM presents, and whether it is the remembered one
   kvmdeck check HOST            is the sign-in still good
+  kvmdeck share-login HOST YOU@OTHER   let another computer of yours use this sign-in (copied there over ssh;
+                                no password needed)
+  kvmdeck view HOST             open a window on the far computer: its picture, your keyboard and mouse
+      --clipboard YOU@FAR       share the clipboard with the far computer, like a virtual machine does: copy on
+                                one, paste on the other. FAR is the far computer itself (not the KVM), reached by
+                                ssh with no password, with kvmdeck installed there too. Remembered for next time.
+      --no-clipboard            stop sharing the clipboard, and forget the setting
+      --picture WAY             get the picture this way and no better: h264 (the default: best first), jpeg,
+                                or stills. For when a better way misbehaves on your KVM.
+  kvmdeck report HOST           look at how the KVM's picture really behaves, and say it in a few lines
+      --type-it                 also type the report on the far computer (into whatever has the keyboard
+                                there), for when nothing can be copied across
   kvmdeck type HOST TEXT        type TEXT on the far computer, key by key (TEXT of - reads it from standard input)
-  kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2, ControlLeft ...)
+  kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2 ...); join names with +
+                                to press them together (ControlLeft+AltLeft+Delete, AltLeft+Tab, MetaLeft)
   kvmdeck release HOST          let go of every key on the far computer (for a key that is stuck down)
+
+  kvmdeck update                fetch the newest build and put it in place of this one (checked against the
+                                release page's checksum; the build in place is kept as kvmdeck.previous)
 
   --hold MS           how long each key stays down (default 40)
   --gap MS            the pause after each key comes up (default 20)
+  --show-password     with login: show the password as you type it
   --password-stdin    with login: read the password from standard input, for scripts
   --version           print the version
 
 Stopping it part-way (Ctrl+C) lets go of every key it was holding before it exits.";
 
 /// Set by Ctrl+C or a request to end: finish cleanly, leaving no key down.
-static STOP: AtomicBool = AtomicBool::new(false);
+pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
-        println!("kvmdeck {}", env!("CARGO_PKG_VERSION"));
+        // Release builds are made with KVMDECK_COMMIT set, so a build can say exactly what it is.
+        println!("kvmdeck {}{}", env!("CARGO_PKG_VERSION"), option_env!("KVMDECK_COMMIT").map(|c| format!(" ({c})")).unwrap_or_default());
         return;
     }
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
@@ -55,6 +79,14 @@ fn take_ms(args: &mut Vec<String>, name: &str, default: u64) -> Result<Duration,
     Ok(Duration::from_millis(value))
 }
 
+/// Take `--name VALUE` out of the arguments.
+fn take_value(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
+    let Some(at) = args.iter().position(|a| a == name) else { return Ok(None) };
+    let value = args.get(at + 1).filter(|v| !v.starts_with("--")).cloned().ok_or(format!("{name} needs a value after it"))?;
+    args.drain(at..=at + 1);
+    Ok(Some(value))
+}
+
 /// Take a plain `--name` switch out of the arguments.
 fn take_switch(args: &mut Vec<String>, name: &str) -> bool {
     let before = args.len();
@@ -66,6 +98,17 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     let hold = take_ms(&mut args, "--hold", 40)?;
     let gap = take_ms(&mut args, "--gap", 20)?;
     let password_stdin = take_switch(&mut args, "--password-stdin");
+    let clipboard = take_value(&mut args, "--clipboard")?;
+    let clipboard_command = take_value(&mut args, "--clipboard-command")?;
+    let no_clipboard = take_switch(&mut args, "--no-clipboard");
+    let type_it = take_switch(&mut args, "--type-it");
+    let skip_ways = match take_value(&mut args, "--picture")?.as_deref() {
+        None | Some("h264") => 0,
+        Some("jpeg") => 1,
+        Some("stills") => 2,
+        Some(other) => return Err(format!("--picture takes h264, jpeg or stills, not {other:?}")),
+    };
+    let show_password = take_switch(&mut args, "--show-password");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     // The text to type may itself start with "--", so only the words before it are checked for stray options.
     let checked = if words.first() == Some(&"type") { &words[..words.len().min(2)] } else { &words[..] };
@@ -73,8 +116,8 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
         return Err(format!("{unknown} is not an option kvmdeck knows. See: kvmdeck --help"));
     }
     match words.as_slice() {
-        ["login", host] => login(host, "admin", password_stdin),
-        ["login", host, user] => login(host, user, password_stdin),
+        ["login", host] => login(host, "admin", password_stdin, show_password),
+        ["login", host, user] => login(host, user, password_stdin, show_password),
         ["cert", host] => {
             let kvm = conn::Kvm::open(host)?;
             let seen = kvm.present_certificate()?;
@@ -102,12 +145,32 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             send(host, &keys::steps_for(text)?, hold, gap)
         }
         ["type", host, text] => send(host, &keys::steps_for(text)?, hold, gap),
+        ["view", host] => {
+            // How to start the clipboard helper: given now (and remembered), or remembered from before.
+            let kvm = conn::Kvm::open(host)?;
+            if no_clipboard {
+                kvm.set_clipboard(None)?;
+            } else if let Some(target) = &clipboard {
+                kvm.set_clipboard(Some(&share::over_ssh(target)?))?;
+            } else if let Some(command) = &clipboard_command {
+                kvm.set_clipboard(Some(command))?;
+            }
+            view::run(host, kvm.clipboard(), skip_ways)
+        }
+        ["update"] => update::run(),
+        ["report", host] => report::run(host, type_it, &STOP),
+        ["share-login", host, target] => {
+            conn::Kvm::open(host)?.share_login(target)?;
+            println!("{target} can now use this sign-in to {host}");
+            Ok(())
+        }
+        // The helper the window starts on the far computer for the shared clipboard. Not run by hand.
+        ["clip-agent"] => share::agent(),
         ["release", host] => send(host, &keys::release_all(), hold, Duration::from_millis(2)),
         ["key", host, names @ ..] if !names.is_empty() => {
             let mut steps = Vec::new();
             for name in names {
-                let key = keys::known(name).ok_or(format!("{name} is not a key name the KVM knows"))?;
-                steps.extend([(key, true), (key, false)]);
+                steps.extend(keys::chord(name)?);
             }
             send(host, &steps, hold, gap)
         }
@@ -115,9 +178,12 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
     }
 }
 
-fn login(host: &str, user: &str, password_stdin: bool) -> Result<(), String> {
+fn login(host: &str, user: &str, password_stdin: bool, show_password: bool) -> Result<(), String> {
     let kvm = conn::Kvm::open(host)?;
-    let password = if password_stdin {
+    if show_password && !password_stdin {
+        eprint!("password for {user} on {host} (it shows as you type): ");
+    }
+    let password = if password_stdin || show_password {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).map_err(|e| format!("cannot read the password: {e}"))?;
         line.trim_end_matches(['\n', '\r']).to_string()
@@ -142,7 +208,7 @@ fn send(host: &str, steps: &[keys::Step], hold: Duration, gap: Duration) -> Resu
     if !kvm.knows_certificate() {
         return Err(format!("{host} is not known yet. Run: kvmdeck login {host}"));
     }
-    let (mut channel, version) = kvm.channel()?;
+    let (mut channel, version) = kvm.channel(false)?;
     let sent = conn::send_steps(&mut channel, steps, hold, gap, &STOP)?;
     channel.close(None).ok();
     channel.flush().ok();

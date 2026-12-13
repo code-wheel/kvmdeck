@@ -4,8 +4,8 @@
 //! fingerprint the first time we sign in and refuse any other afterwards (trust on first use).
 
 use std::fs;
-use std::io::Write;
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +21,9 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::{Message, WebSocket};
 
 use crate::keys::{message, Step};
+
+/// How every "you are no longer signed in" message begins.
+pub const SIGNED_OUT: &str = "the sign-in has run out";
 
 type Fingerprint = [u8; 32];
 pub type Channel = WebSocket<StreamOwned<ClientConnection, TcpStream>>;
@@ -83,6 +86,7 @@ pub struct Kvm {
     dir: PathBuf,
     verifier: Arc<Pinned>,
     tls: Arc<ClientConfig>,
+    agent: ureq::Agent,
 }
 
 impl Kvm {
@@ -108,7 +112,10 @@ impl Kvm {
             .dangerous()
             .with_custom_certificate_verifier(verifier.clone())
             .with_no_client_auth();
-        Ok(Kvm { host: host.to_string(), dir, verifier, tls: Arc::new(tls) })
+        let tls = Arc::new(tls);
+        // One agent for the life of the program, so requests share a connection and its handshake.
+        let agent = ureq::AgentBuilder::new().tls_config(tls.clone()).timeout(Duration::from_secs(10)).build();
+        Ok(Kvm { host: host.to_string(), dir, verifier, tls, agent })
     }
 
     pub fn knows_certificate(&self) -> bool {
@@ -137,14 +144,45 @@ impl Kvm {
         file.write_all(text.as_bytes()).map_err(|e| e.to_string())
     }
 
+    /// How to start the clipboard helper on the computer behind this KVM, if that has been set up.
+    pub fn clipboard(&self) -> Option<String> {
+        fs::read_to_string(self.dir.join(format!("{}.clipboard", self.host))).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+    }
+
+    /// Remember (or, with None, forget) how to start the clipboard helper for this KVM.
+    pub fn set_clipboard(&self, command: Option<&str>) -> Result<(), String> {
+        match command {
+            Some(command) => self.keep(&format!("{}.clipboard", self.host), command),
+            None => {
+                fs::remove_file(self.dir.join(format!("{}.clipboard", self.host))).ok();
+                Ok(())
+            }
+        }
+    }
+
     fn token(&self) -> Result<String, String> {
         let text = fs::read_to_string(self.dir.join(format!("{}.token", self.host)))
             .map_err(|_| format!("not signed in to {0}. Run: kvmdeck login {0}", self.host))?;
         Ok(text.trim().to_string())
     }
 
-    fn agent(&self) -> ureq::Agent {
-        ureq::AgentBuilder::new().tls_config(self.tls.clone()).timeout(Duration::from_secs(10)).build()
+    fn agent(&self) -> &ureq::Agent {
+        &self.agent
+    }
+
+    /// One still picture of the far screen, as the JPEG the KVM hands out.
+    pub fn snapshot(&self) -> Result<Vec<u8>, String> {
+        let url = format!("https://{}/api/streamer/snapshot", self.host);
+        let reply = match self.agent().get(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
+            Ok(reply) => reply,
+            Err(ureq::Error::Status(401 | 403, _)) => return Err(format!("{SIGNED_OUT}. Run: kvmdeck login {}", self.host)),
+            Err(ureq::Error::Status(503, _)) => return Err("the KVM has no picture right now".into()),
+            Err(ureq::Error::Status(code, _)) => return Err(format!("the KVM answered {code} when asked for a picture")),
+            Err(e) => return Err(format!("cannot reach {}: {e}", self.host)),
+        };
+        let mut bytes = Vec::new();
+        reply.into_reader().take(64 << 20).read_to_end(&mut bytes).map_err(|e| format!("the picture did not arrive whole: {e}"))?;
+        Ok(bytes)
     }
 
     /// Sign in. The password goes to the KVM and nowhere else; we keep the session token it gives back.
@@ -152,7 +190,11 @@ impl Kvm {
         let url = format!("https://{}/api/auth/login", self.host);
         let reply = match self.agent().post(&url).send_form(&[("user", user), ("passwd", password), ("expire", "0")]) {
             Ok(reply) => reply,
-            Err(ureq::Error::Status(403, _)) => return Err("the KVM refused that user and password".into()),
+            Err(ureq::Error::Status(403, _)) => {
+                return Err(format!(
+                    "the KVM refused that password for the user \"{user}\".\n  It is the password you type on the KVM's own web page (that page signs in as \"admin\" too).\n  If the KVM asks for a 6-digit code, type it right after the password, with no space.\n  To see what you type, add --show-password. Go gently: too many wrong tries lock the sign-in for a while."
+                ))
+            }
             Err(ureq::Error::Status(429, _)) => return Err("too many tries: the KVM asks you to wait before the next one".into()),
             Err(ureq::Error::Status(code, _)) => return Err(format!("the KVM answered {code} to the sign-in")),
             Err(e) => return Err(format!("cannot reach {}: {e}", self.host)),
@@ -165,6 +207,118 @@ impl Kvm {
         }
         let token = result["token"].as_str().ok_or("the sign-in answer held no token")?;
         self.keep(&format!("{}.token", self.host), token)
+    }
+
+    /// Put a GL.iNet KVM into the state where the standard video routes work. Two things, both read in its
+    /// open server code and both done by its own web page before it uses these routes:
+    ///
+    /// - `gl_webrtc=false`: by default it runs its own video pipeline for its web page, and while that is on
+    ///   the standard video program is not running at all: no H.264 route, no run of JPEGs.
+    /// - `video_format=0`: it can be left encoding H.265, and then the H.264 route stays silent.
+    ///
+    /// A KVM that knows neither setting ignores them, so the answer is not checked. (A sign-in that ran out
+    /// shows up on the very next request.)
+    ///
+    /// The steps and their order are the page's own: the pipeline switch, then the format, then a wait
+    /// until the KVM says its video program is up.
+    fn use_the_standard_video(&self) -> Result<(), String> {
+        self.token()?;
+        self.set_param("gl_webrtc=false").ok();
+        self.set_param("video_format=0").ok();
+        let until = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < until {
+            match self.streamer_state() {
+                Ok(state) if state["result"]["streamer"].is_null() => std::thread::sleep(Duration::from_millis(250)),
+                _ => break, // up, or a KVM that does not tell: either way, go on
+            }
+        }
+        Ok(())
+    }
+
+    /// Change one setting of the KVM's video (`name=value`). Returns the KVM's answer as a status number.
+    pub fn set_param(&self, setting: &str) -> Result<u16, String> {
+        let url = format!("https://{}/api/streamer/set_params?{setting}", self.host);
+        match self.agent().post(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
+            Ok(reply) => Ok(reply.status()),
+            Err(ureq::Error::Status(code, _)) => Ok(code),
+            Err(e) => Err(format!("cannot reach {}: {e}", self.host)),
+        }
+    }
+
+    /// Have the KVM start its video program afresh. A stream started afresh begins with its header.
+    pub fn restart_video(&self) -> Result<u16, String> {
+        let url = format!("https://{}/api/streamer/reset", self.host);
+        match self.agent().post(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
+            Ok(reply) => Ok(reply.status()),
+            Err(ureq::Error::Status(code, _)) => Ok(code),
+            Err(e) => Err(format!("cannot reach {}: {e}", self.host)),
+        }
+    }
+
+    /// Let another computer of yours use this sign-in: copy the remembered certificate and the session token
+    /// there over ssh, into kvmdeck's own settings folder. The password is not involved; we never had it.
+    pub fn share_login(&self, target: &str) -> Result<(), String> {
+        let target = crate::share::ssh_address(target)?;
+        let cert =
+            fs::read_to_string(self.dir.join(format!("{}.cert", self.host))).map_err(|_| format!("{0} is not known yet. Run: kvmdeck login {0}", self.host))?;
+        let token = self.token()?;
+        let plain = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric());
+        if !plain(cert.trim()) || !plain(&token) || self.host.contains(['[', ']']) {
+            return Err("this sign-in is not in a form that can be passed on".into());
+        }
+        // The two lines go in on standard input, never on a command line where others could see them.
+        let there = format!(
+            "umask 077; d=\"$HOME/.config/kvmdeck\"; mkdir -p \"$d\" && IFS= read -r cert && IFS= read -r token && printf %s \"$cert\" > \"$d/{0}.cert\" && printf %s \"$token\" > \"$d/{0}.token\" && echo kept",
+            self.host
+        );
+        let ssh = std::env::var("KVMDECK_SSH").unwrap_or_else(|_| "ssh".to_string());
+        let mut child = std::process::Command::new(&ssh)
+            .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", target, &there])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot run {ssh}: {e}"))?;
+        child.stdin.take().unwrap().write_all(format!("{}\n{token}\n", cert.trim()).as_bytes()).ok();
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        if String::from_utf8_lossy(&out.stdout).trim() == "kept" {
+            Ok(())
+        } else {
+            let said = String::from_utf8_lossy(&out.stderr);
+            Err(format!("could not pass the sign-in to {target}: {}", said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("ssh gave no reason")))
+        }
+    }
+
+    /// What the KVM says about its video right now, as it gives it.
+    pub fn streamer_state(&self) -> Result<serde_json::Value, String> {
+        let url = format!("https://{}/api/streamer", self.host);
+        let reply = match self.agent().get(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
+            Ok(reply) => reply,
+            Err(ureq::Error::Status(code, _)) => return Err(format!("the KVM answered {code} when asked about its video")),
+            Err(e) => return Err(format!("cannot reach {}: {e}", self.host)),
+        };
+        let text = reply.into_string().map_err(|e| format!("cannot read what the KVM says about its video: {e}"))?;
+        serde_json::from_str(&text).map_err(|_| "what the KVM says about its video is not JSON".to_string())
+    }
+
+    /// The KVM's live picture: one JPEG after another over one long connection.
+    pub fn live_pictures(&self) -> Result<LivePictures, String> {
+        self.use_the_standard_video()?;
+        // Its own agent: no limit on how long the whole answer may take (it never ends), only on how long
+        // the KVM may stay silent.
+        let agent =
+            ureq::AgentBuilder::new().tls_config(self.tls.clone()).timeout_connect(Duration::from_secs(10)).timeout_read(Duration::from_secs(10)).build();
+        let url = format!("https://{}/streamer/stream", self.host);
+        let reply = match agent.get(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
+            Ok(reply) => reply,
+            Err(ureq::Error::Status(401 | 403, _)) => return Err(format!("{SIGNED_OUT}. Run: kvmdeck login {}", self.host)),
+            Err(ureq::Error::Status(code, _)) => return Err(format!("the KVM answered {code} when asked for its live picture")),
+            Err(e) => return Err(format!("cannot reach {}: {e}", self.host)),
+        };
+        if !reply.content_type().starts_with("multipart/") {
+            return Err(format!("the KVM's live picture came as {:?}, not as a run of pictures", reply.content_type()));
+        }
+        Ok(LivePictures { from: BufReader::with_capacity(256 << 10, reply.into_reader()) })
     }
 
     /// Connect without signing in and say which certificate the KVM presents.
@@ -187,24 +341,33 @@ impl Kvm {
         }
     }
 
-    /// Open the live channel and wait until the server says it is ready for events.
-    /// Returns the channel and the server's version as it states it.
-    pub fn channel(&self) -> Result<(Channel, String), String> {
+    /// Open a WebSocket to the KVM at `path`, signed in with the kept token.
+    fn socket(&self, path: &str) -> Result<Channel, String> {
         let token = self.token()?;
         let address = if self.host.contains(':') { self.host.clone() } else { format!("{}:443", self.host) };
-        let tcp = TcpStream::connect(&address).map_err(|e| format!("cannot reach {}: {e}", self.host))?;
+        let to = address.to_socket_addrs().ok().and_then(|mut found| found.next()).ok_or(format!("cannot find {}", self.host))?;
+        let tcp = TcpStream::connect_timeout(&to, Duration::from_secs(5)).map_err(|e| format!("cannot reach {}: {e}", self.host))?;
         tcp.set_read_timeout(Some(Duration::from_secs(10))).ok();
         tcp.set_nodelay(true).ok();
         let name = ServerName::try_from(self.host.split(':').next().unwrap_or(&self.host).to_string()).map_err(|e| e.to_string())?;
         let session = ClientConnection::new(self.tls.clone(), name).map_err(|e| e.to_string())?;
-        let mut request = format!("wss://{}/api/ws?stream=0", self.host).into_client_request().map_err(|e| e.to_string())?;
+        let mut request = format!("wss://{}{path}", self.host).into_client_request().map_err(|e| e.to_string())?;
         request.headers_mut().insert("Cookie", format!("auth_token={token}").parse().map_err(|_| "the kept token is not usable: sign in again")?);
-        let (mut socket, _) = tungstenite::client(request, StreamOwned::new(session, tcp)).map_err(|e| match e {
+        let (socket, _) = tungstenite::client(request, StreamOwned::new(session, tcp)).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) if matches!(r.status().as_u16(), 401 | 403) => {
-                format!("the sign-in has run out. Run: kvmdeck login {}", self.host)
+                format!("{SIGNED_OUT}. Run: kvmdeck login {}", self.host)
             }
-            other => format!("cannot open the live channel: {other}"),
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r)) => format!("the KVM answered {} at {path}", r.status().as_u16()),
+            other => format!("cannot open {path}: {other}"),
         })?;
+        Ok(socket)
+    }
+
+    /// Open the live channel and wait until the server says it is ready for events.
+    /// `picture`: ask the KVM to keep its picture running for as long as this channel is open.
+    /// Returns the channel and the server's version as it states it.
+    pub fn channel(&self, picture: bool) -> Result<(Channel, String), String> {
+        let mut socket = self.socket(&format!("/api/ws?stream={}", picture as u8))?;
         loop {
             match socket.read().map_err(|e| format!("the live channel closed before it was ready: {e}"))? {
                 Message::Text(text) => {
@@ -219,11 +382,87 @@ impl Kvm {
             }
         }
     }
+
+    /// The KVM's H.264 video, over its own route for it (`/api/media/ws`). It first says what it can send;
+    /// we ask it to start, and then frames come one message each.
+    pub fn video(&self) -> Result<Video, String> {
+        self.use_the_standard_video()?;
+        let mut socket = self.socket("/api/media/ws")?;
+        loop {
+            match socket.read().map_err(|e| format!("the KVM's video route closed before it was ready: {e}"))? {
+                Message::Text(text) => {
+                    let event: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+                    if event["event_type"] == "media" {
+                        if !event["event"]["video"]["h264"].is_object() {
+                            return Err("the KVM has no H.264 video to give".into());
+                        }
+                        break;
+                    }
+                }
+                Message::Close(_) => return Err("the KVM closed its video route".into()),
+                _ => {}
+            }
+        }
+        let start = serde_json::json!({ "event_type": "start", "event": { "type": "video", "format": "h264" } }).to_string();
+        socket.send(Message::Text(start)).map_err(|e| format!("cannot ask the KVM to start its video: {e}"))?;
+        // Short waits from here on, so a video that has gone quiet is noticed and checked on.
+        socket.get_mut().sock.set_read_timeout(Some(Duration::from_secs(1))).ok();
+        Ok(Video { socket, unanswered: 0 })
+    }
+}
+
+/// H.264 video from the KVM: one frame a message.
+pub struct Video {
+    socket: Channel,
+    /// How many "are you there" in a row the KVM has left unanswered.
+    unanswered: u32,
+}
+
+/// What one message on the video route holds: a frame (is it a key frame, and its bytes), or something else.
+fn video_frame(message: &[u8]) -> Option<(bool, &[u8])> {
+    match message {
+        [1, key, frame @ ..] if !frame.is_empty() => Some((*key != 0, frame)),
+        _ => None,
+    }
+}
+
+impl Video {
+    /// The next frame: whether it is a key frame (one that needs no earlier frame), and its bytes.
+    /// None when a second has passed with no frame. That is normal: a screen that does not change may send
+    /// nothing. Each such second we ask the KVM whether it is still there, and it is an error only when it
+    /// stops answering.
+    pub fn next_frame(&mut self) -> Result<Option<(bool, Vec<u8>)>, String> {
+        loop {
+            match self.socket.read() {
+                Ok(Message::Binary(message)) => {
+                    self.unanswered = 0; // a frame, or the answer to our "are you there"
+                    if let Some((key, frame)) = video_frame(&message) {
+                        return Ok(Some((key, frame.to_vec())));
+                    }
+                }
+                Ok(Message::Close(_)) => return Err("the KVM closed its video route".into()),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    self.unanswered += 1;
+                    if self.unanswered > 5 || self.socket.send(Message::Binary(vec![0])).is_err() {
+                        return Err("the KVM's video route stopped answering".into());
+                    }
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("the KVM's video stopped: {e}")),
+            }
+        }
+    }
+
+    /// Ask for a key frame: a frame that can be shown without the ones before it.
+    pub fn ask_for_key_frame(&mut self) {
+        self.socket.send(Message::Binary(vec![1])).ok();
+    }
 }
 
 /// The server wipes its waiting key events whenever a session closes, so we wait this long after the last
 /// one before closing ours. (Read in the server's code: its clear on session open and close.)
-const LINGER: Duration = Duration::from_millis(150);
+pub const LINGER: Duration = Duration::from_millis(150);
 
 /// Sleep, but wake early when asked to stop.
 fn pause(time: Duration, stop: &AtomicBool) {
@@ -237,15 +476,77 @@ fn pause(time: Duration, stop: &AtomicBool) {
     }
 }
 
+/// A run of pictures from the KVM (motion JPEG): each comes with a few header lines that say how long it is.
+pub struct LivePictures {
+    from: BufReader<Box<dyn Read + Send + Sync>>,
+}
+
+impl LivePictures {
+    /// The next picture, as the JPEG the KVM sent. Waits for it.
+    pub fn next_picture(&mut self) -> Result<Vec<u8>, String> {
+        next_part(&mut self.from)
+    }
+}
+
+/// Read one part of a "multipart" answer: header lines, a blank line, then as many bytes as the headers said.
+fn next_part(from: &mut impl BufRead) -> Result<Vec<u8>, String> {
+    let mut length: Option<usize> = None;
+    let mut in_headers = false;
+    loop {
+        let mut line = String::new();
+        if from.read_line(&mut line).map_err(|e| format!("the live picture stopped: {e}"))? == 0 {
+            return Err("the KVM ended the live picture".into());
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            if in_headers {
+                break; // the blank line that ends the headers
+            }
+            continue; // the blank line after the picture before
+        }
+        if line.starts_with("--") {
+            continue; // the line that separates one picture from the next
+        }
+        in_headers = true;
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().ok();
+            }
+        }
+    }
+    let length = length.ok_or("the live picture does not say how long each picture is")?;
+    if length == 0 || length > 64 << 20 {
+        return Err(format!("the live picture claims a picture of {length} bytes"));
+    }
+    let mut picture = vec![0; length];
+    from.read_exact(&mut picture).map_err(|e| format!("the live picture stopped part-way: {e}"))?;
+    Ok(picture)
+}
+
+/// Make reads on the channel give up after a few milliseconds, so one thread can both send and listen.
+pub fn quick_reads(socket: &mut Channel) {
+    socket.get_mut().sock.set_read_timeout(Some(Duration::from_millis(4))).ok();
+}
+
 /// Send steps down the channel: each key is held for `hold`, with `gap` before the next one.
 /// Asked to stop part-way, it sends no more and lets go of every key it has down.
 /// Returns how many of the steps were sent.
 pub fn send_steps(socket: &mut Channel, steps: &[Step], hold: Duration, gap: Duration, stop: &AtomicBool) -> Result<usize, String> {
     let mut down: Vec<&'static str> = Vec::new();
     let mut sent = 0;
+    // A long text takes a while, and the server asks "are you there" as it goes. One that gets no answer
+    // closes the channel. So listen for a moment now and then.
+    quick_reads(socket);
+    let mut listened = Instant::now();
     for step in steps {
         if stop.load(Ordering::SeqCst) {
             break;
+        }
+        if listened.elapsed() >= Duration::from_millis(500) {
+            listened = Instant::now();
+            if let Ok(Message::Close(_)) = socket.read() {
+                return Err("the KVM closed the live channel part-way".into());
+            }
         }
         socket.send(Message::Text(message(*step))).map_err(|e| format!("the live channel broke while sending {}: {e}", step.0))?;
         sent += 1;
@@ -272,6 +573,35 @@ mod tests {
         let f: Fingerprint = Sha256::digest(b"some certificate").into();
         assert_eq!(unhex(&hex(&f)), Some(f));
         assert_eq!(unhex(&format!("{}\n", hex(&f))), Some(f));
+    }
+
+    #[test]
+    fn a_video_message_is_a_frame_only_when_it_says_so() {
+        assert_eq!(video_frame(&[1, 1, 0, 0, 0, 1, 0x67]), Some((true, &[0, 0, 0, 1, 0x67][..])), "a key frame");
+        assert_eq!(video_frame(&[1, 0, 9, 9]), Some((false, &[9, 9][..])), "a frame that builds on the one before");
+        assert_eq!(video_frame(&[255]), None, "the answer to 'are you there' is not a frame");
+        assert_eq!(video_frame(&[1, 1]), None, "a frame with nothing in it is not a frame");
+        assert_eq!(video_frame(&[2, 1, 5]), None);
+        assert_eq!(video_frame(&[]), None);
+    }
+
+    #[test]
+    fn pictures_are_cut_out_of_the_live_run_by_their_stated_length() {
+        // The shape uStreamer sends: a separator line, header lines, a blank line, the bytes, a line end.
+        let mut run: &[u8] = b"--boundarydonotcross\r\nContent-Type: image/jpeg\r\nContent-Length: 5\r\nX-Timestamp: 1.5\r\n\r\nAB\r\nC\r\n--boundarydonotcross\r\ncontent-length: 3\r\n\r\nxyz\r\n--boundarydonotcross\r\n";
+        assert_eq!(next_part(&mut run).unwrap(), b"AB\r\nC", "bytes that look like line ends belong to the picture");
+        assert_eq!(next_part(&mut run).unwrap(), b"xyz", "the header's name may be written small");
+        assert!(next_part(&mut run).unwrap_err().contains("ended"), "when the run ends, say so");
+    }
+
+    #[test]
+    fn a_live_run_that_cannot_be_trusted_is_refused() {
+        let mut no_length: &[u8] = b"--b\r\nContent-Type: image/jpeg\r\n\r\nABC";
+        assert!(next_part(&mut no_length).unwrap_err().contains("how long"));
+        let mut too_long: &[u8] = b"--b\r\nContent-Length: 99999999999\r\n\r\nABC";
+        assert!(next_part(&mut too_long).is_err());
+        let mut cut_short: &[u8] = b"--b\r\nContent-Length: 10\r\n\r\nABC";
+        assert!(next_part(&mut cut_short).unwrap_err().contains("part-way"));
     }
 
     #[test]

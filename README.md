@@ -7,32 +7,97 @@ you get a web page. kvmdeck is a small native program that talks to the KVM's ow
 
 ## Status: early
 
-- **Works today:** sign in, type text, tap keys by name, let go of stuck keys.
-- **Next:** a window with the picture, keyboard and mouse. See [ROADMAP.md](ROADMAP.md).
-- **How far it is proven:** the tests run the real program against a stand-in KVM server. The first full
-  run against a real Comet is still to come. Expect rough edges.
+- **Works today:** sign in; a window with the far screen's picture and your keyboard and mouse; type text;
+  tap keys by name; let go of stuck keys.
+- **The picture is the KVM's H.264 video** when it has that, else its run of JPEGs, else one still after
+  another. The title bar says which you have, how many pictures a second, how many megabits a second, and
+  why a better way is not in use. See [ROADMAP.md](ROADMAP.md).
+- **If the connection drops, the window stays** and gets it back by itself.
+- **Close the KVM's own web page while you use kvmdeck.** On a GL.iNet KVM the two want the video set up
+  differently, and each switches it when it starts.
+- **How far it is proven:** the tests run the real program, window included, against a stand-in KVM server.
+  On a real Comet, sign-in and the window have worked from one Linux desktop (December 2026). Nothing has
+  been measured there yet. Expect rough edges.
 - **PiKVM:** the Comet's server is a fork of PiKVM's, and kvmdeck uses the interface PiKVM documents, so
   it should work there too. Nobody has tried it yet.
+
+## Install
+
+On Linux (x86-64, glibc 2.34 or newer: Ubuntu 22.04, Debian 12, Fedora 35 and later), copy and run:
+
+```
+mkdir -p ~/.local/bin && curl -fL -o ~/.local/bin/kvmdeck.new https://github.com/mowens3/kvmdeck/releases/latest/download/kvmdeck-x86_64-linux && chmod +x ~/.local/bin/kvmdeck.new && mv ~/.local/bin/kvmdeck.new ~/.local/bin/kvmdeck && ~/.local/bin/kvmdeck --version
+```
+
+(It fetches the build beside the old one and then swaps the name, so it works even while kvmdeck is
+running. A window that is open keeps the old build until you close it and open it again.)
+
+After that, updating is one short command:
+
+```
+kvmdeck update
+```
+
+It fetches the newest build, checks it against the checksum the release page states, makes sure it runs, and
+only then puts it in place. The build that was in place is kept beside it as `kvmdeck.previous`.
+
+Or build it yourself: see Build below.
 
 ## Use
 
 ```
 kvmdeck login HOST          # asks for the KVM's password, once
+kvmdeck view HOST           # a window on the far computer: its picture, your keyboard and mouse
+kvmdeck view HOST --clipboard you@far-computer   # the same, with a shared clipboard (see below)
+kvmdeck view HOST --picture stills   # hold the picture to a plainer way (h264, jpeg or stills) if a better one misbehaves
 kvmdeck type HOST "hello"   # types on the far computer
 kvmdeck key HOST Enter      # taps keys by name
+kvmdeck key HOST ControlLeft+AltLeft+Delete   # presses keys together
 kvmdeck release HOST        # lets go of every key (for a key stuck down)
+kvmdeck report HOST         # looks at how the KVM's picture really behaves, and says it in a few lines
+kvmdeck report HOST --type-it   # the same, and types the report on the far computer
 kvmdeck check HOST          # is the sign-in still good
+kvmdeck share-login HOST you@other-computer   # let another computer of yours use this sign-in (over ssh)
 kvmdeck cert HOST           # which certificate the KVM presents
 kvmdeck --help
 ```
 
 `HOST` is the KVM's name or address on your network, like `192.168.1.50`.
 
+- **Signing in:** the user is `admin`, as on the KVM's own web page, and the password is the one you type
+  there. If your KVM asks for a 6-digit code, type it right after the password, with no space.
+  `--show-password` shows what you type.
 - **Your password is never kept.** Sign-in keeps a session token in `~/.config/kvmdeck/`, readable by you only.
 - **The KVM's certificate is remembered at the first sign-in.** If another one shows up later, kvmdeck stops
   before it sends a password or a key.
-- **No key is left down.** Stop it part-way with Ctrl+C and it lets go of what it holds first.
+- **No key is left down.** Stop it part-way with Ctrl+C and it lets go of what it holds first. The window
+  does the same when it closes or when another window takes the keyboard.
+- **In the window, keys go to the far computer by position,** so the far computer's own layout applies. Keys
+  your desktop takes for itself (Alt+Tab, the Super key) do not reach it: send those from a terminal with
+  `kvmdeck key HOST AltLeft+Tab` or `kvmdeck key HOST MetaLeft`.
 - **US layout.** A character it cannot type stops the whole text, so nothing goes missing quietly.
+
+## Shared clipboard
+
+Copy on one computer, paste on the other, as with a virtual machine:
+
+```
+kvmdeck view HOST --clipboard you@far-computer
+```
+
+`far-computer` is the computer the KVM controls, not the KVM. A KVM carries only picture, keys and mouse, so
+the clipboard needs a small helper on the far computer, the way a virtual machine needs its guest tools.
+kvmdeck starts that helper itself over ssh. For that:
+
+- kvmdeck is installed on the far computer too,
+- you can `ssh you@far-computer` from here with no password (ssh keys),
+- a desktop session is running there.
+
+The setting is remembered, so next time plain `kvmdeck view HOST` shares again. `--no-clipboard` switches it
+off. The title bar says `clipboard shared`, or why it is not.
+
+It carries text only, any text. While the window is open, text you copy on either computer goes to the
+other one, passwords included. It travels inside ssh.
 
 ## Build
 
@@ -46,6 +111,7 @@ Needs Rust and nothing else: no system libraries.
 
 ```
 cargo test                   # unit tests, and end-to-end tests against a stand-in KVM on this machine
+bash e2e/view-test.sh        # tests the window on a private, hidden screen (needs xvfb, xdotool, python3-pil)
 bash e2e/judge-test.sh       # tests the judge (needs an X11 desktop; covers the screen for a minute)
 bash e2e/live.sh HOST        # the live suite, run on the computer the KVM controls, after a sign-in
 ```
