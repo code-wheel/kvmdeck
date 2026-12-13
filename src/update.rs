@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-const RELEASES: &str = "https://api.github.com/repos/mowens3/kvmdeck/releases?per_page=10";
+const RELEASES: &str = "https://api.github.com/repos/code-wheel/kvmdeck/releases?per_page=10";
 const BUILD: &str = "kvmdeck-x86_64-linux";
 
 fn checksum(bytes: &[u8]) -> String {
