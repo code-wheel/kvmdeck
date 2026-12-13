@@ -76,7 +76,7 @@ fn video_route(kvm: &Kvm, stop: &AtomicBool) -> String {
     };
     let (began, mut frames, mut keys, mut bytes) = (Instant::now(), 0, 0, 0usize);
     let (mut kept, mut pictures, mut size, mut trouble) = (Vec::<Vec<u8>>::new(), 0, String::new(), String::new());
-    let mut decoder = openh264::decoder::Decoder::new().ok();
+    let mut decoder = crate::view::video_decoder().ok(); // the window's own, so this shows what the window would
     while began.elapsed() < Duration::from_secs(6) && !stop.load(Ordering::SeqCst) {
         let (key, frame) = match video.next_frame() {
             Ok(Some(frame)) => frame,

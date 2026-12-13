@@ -19,8 +19,9 @@ you get a web page. kvmdeck is a small native program that talks to the KVM's ow
 - **Close the KVM's own web page while you use kvmdeck.** On a GL.iNet KVM the two want the video set up
   differently, and each switches it when it starts.
 - **How far it is proven:** the tests run the real program, window included, against a stand-in KVM server.
-  On a real Comet, sign-in and the window have worked from one Linux desktop (December 2026). Nothing has
-  been measured there yet. Expect rough edges.
+  On a real Comet, sign-in and the window have worked from one Linux desktop (December 2026), and the
+  picture has been measured: live H.264 at a steady 60 pictures a second from a 2560x1440 screen. The
+  keyboard has not been measured there yet. Expect rough edges.
 - **PiKVM:** the Comet's server is a fork of PiKVM's, and kvmdeck uses the interface PiKVM documents, so
   it should work there too. Nobody has tried it yet.
 
