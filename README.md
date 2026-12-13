@@ -5,6 +5,10 @@ Reach a computer through a PiKVM-style remote KVM, with no browser.
 First target: the GL.iNet Comet, on Linux. Its maker ships desktop apps for Windows and macOS. On Linux
 you get a web page. kvmdeck is a small native program that talks to the KVM's own server directly.
 
+kvmdeck is an independent project. It is not made, endorsed or supported by GL.iNet or by PiKVM; their
+names are used here only to say what it works with. Problems with kvmdeck belong in this repository's
+issues, not with them.
+
 ## Status: early
 
 - **Works today:** sign in; a window with the far screen's picture and your keyboard and mouse; type text;
