@@ -121,7 +121,9 @@ data on that: it counts keys never let go.
    when the window gets the keyboard is not passed on.
 3. **Live video.** *Built against the stand-in server, which sends real H.264. On a real Comet
    (2026-12-13, far screen 2560x1440 at 60): H.264 shows at a steady 60 pictures a second, about 1 Mbit/s
-   on a still desktop; stills work; the run of JPEGs does not (see Known gaps).*
+   on a still desktop; stills work; the run of JPEGs does not (see Known gaps). The test build 0.1.1-dev,
+   the first released with version 0.9 of the decoder library, was used there live the same day: 60
+   pictures a second by its title bar. Nothing else was measured in that run, its colours included.*
    **What it took on the real Comet.** Its H.264 is High profile, level 5.0, with its key frame kept as a
    long-term reference and its pictures numbered in twos. For anything but Baseline, OpenH264 holds one
    picture back, and with that numbering it never lets it go by itself. The decoder's wrapper took it out
