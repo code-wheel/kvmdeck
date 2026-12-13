@@ -1,0 +1,79 @@
+name: ci
+# Once a commit: a pull request's commits run as the pull request, and main's own commits run when pushed (the run
+# the release lane looks up before a release). Pushes to other branches and tags don't run it.
+#
+#   test    formatting, lint, and `cargo test`: the unit tests, and the end-to-end tests that run the real program
+#           against a stand-in KVM
+#   window  the window's end-to-end tests on a hidden screen: the real `kvmdeck view`, real key presses and mouse
+#           clicks, a stand-in KVM (e2e/view-test.sh)
+#   build   the Linux build, made as publish.yml makes it at a version tag: the same runner and the same lines. A
+#           build that fails is then seen on the pull request and not after the tag, where it would leave a version
+#           that can't be published. The release lane checks that the two files match before it tags. The build is
+#           kept with the run, so a pull request's build can be fetched and tried.
+#
+# The runner and the Rust version are named, not "latest", so a build does not change until someone changes it here.
+# Every action is named by its commit. Nothing here holds a secret, and no job can write to the repository.
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  CARGO_TERM_COLOR: always
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The Rust this project is built with
+        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy && rustup default 1.100.0
+      - name: Formatting
+        run: cargo fmt --check
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit and end-to-end tests
+        run: cargo test --locked
+  window:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The Rust this project is built with
+        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy && rustup default 1.100.0
+      - name: A hidden screen, and the tools that press keys and read the window
+        run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          xvfb xauth xdotool x11-utils x11-xkb-utils zenity xclip python3-pil
+          libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrandr2 libxkbcommon0 libxkbcommon-x11-0
+      - name: The window's end-to-end tests
+        run: bash e2e/view-test.sh
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The Rust this project is built with
+        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy && rustup default 1.100.0
+      - name: Build
+        run: KVMDECK_COMMIT=$(git rev-parse --short HEAD) cargo build --release --locked
+      - name: The build runs and names itself
+        run: |
+          cp target/release/kvmdeck kvmdeck-x86_64-linux
+          ./kvmdeck-x86_64-linux --version
+          sha256sum kvmdeck-x86_64-linux
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kvmdeck-x86_64-linux
+          path: kvmdeck-x86_64-linux
+          if-no-files-found: error

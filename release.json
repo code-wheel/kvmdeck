@@ -1,0 +1,29 @@
+{
+  "_note": "kvmdeck's release path. What is released is one file on the GitHub release page, kvmdeck-x86_64-linux, built on GitHub by publish.yml when the release lane pushes a version tag. A version with a dash in it (0.1.1-dev) is a test build (a pre-release).",
+  "name": "kvmdeck",
+  "session": "kvmdeck",
+  "remote": "origin",
+  "branch": "main",
+  "version": "python3 -c \"import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])\"",
+  "tag": "v{version}",
+  "versions": ["Cargo.toml"],
+  "sawbuck": "0.2.16",
+  "preflight": [
+    {"what": "formatting and lint", "run": "cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings"},
+    {"what": "the unit tests, and the end-to-end tests against a stand-in KVM", "run": "cargo test --locked"},
+    {"what": "this machine's build of the commit says {version}", "run": "cargo build --release --locked && ./target/release/kvmdeck --version | grep -qF 'kvmdeck {version}'"},
+    {"what": "CI passed for this commit: tests, the window's tests on a hidden screen, and the build (ci.yml)", "run": "test \"$(gh run list -R code-wheel/kvmdeck --workflow ci.yml --commit \"$(git rev-parse HEAD)\" --json conclusion -q 'map(.conclusion) | (length > 0 and all(. == \"success\"))')\" = true", "real_only": true}
+  ],
+  "ships": "cargo build --release --locked -q && echo \"one file, kvmdeck-x86_64-linux, built on GitHub from this commit (publish.yml). The same commit built on this machine: $(stat -c %s target/release/kvmdeck) bytes, $(./target/release/kvmdeck --version)\"",
+  "after": [
+    {"what": "the publish workflow for v{version} ended in success", "run": "c=$(gh run list -R code-wheel/kvmdeck --workflow publish.yml --branch v{version} --limit 1 --json conclusion -q '.[0].conclusion // \"\"'); [ \"$c\" = success ] && exit 0; [ -z \"$c\" ] && exit 75; echo \"the publish run ended: $c\"; exit 1", "stops": true},
+    {"what": "the release page lists the build for v{version} with a checksum", "run": "gh api repos/code-wheel/kvmdeck/releases/tags/v{version} --jq '.assets[] | select(.name == \"kvmdeck-x86_64-linux\") | .digest' | grep -q '^sha256:'"},
+    {"what": "the build fetched from the release page matches that checksum and says {version}", "run": "d=$(gh api repos/code-wheel/kvmdeck/releases/tags/v{version} --jq '.assets[] | select(.name == \"kvmdeck-x86_64-linux\") | .digest') && curl -fsSL -o kvmdeck https://github.com/code-wheel/kvmdeck/releases/download/v{version}/kvmdeck-x86_64-linux && test \"sha256:$(sha256sum kvmdeck | cut -d' ' -f1)\" = \"$d\" && chmod +x kvmdeck && ./kvmdeck --version | grep -qF 'kvmdeck {version} ('"},
+    {"what": "`kvmdeck update`, run by the fetched build, finds itself to be the newest", "run": "curl -fsSL -o kvmdeck https://github.com/code-wheel/kvmdeck/releases/download/v{version}/kvmdeck-x86_64-linux && chmod +x kvmdeck && test \"$(./kvmdeck update)\" = 'already the newest build'"}
+  ],
+  "after_minutes": 30,
+  "again": "gh run rerun \"$(gh run list -R code-wheel/kvmdeck --workflow publish.yml --branch {tag} --limit 1 --json databaseId -q '.[0].databaseId')\" --failed -R code-wheel/kvmdeck",
+  "way_back": [
+    "take the build off the release page: gh release delete {tag} -R code-wheel/kvmdeck (the tag itself stays). `kvmdeck update` then follows the newest build still listed; a copy that already took {version} keeps it until a newer build is released"
+  ]
+}
