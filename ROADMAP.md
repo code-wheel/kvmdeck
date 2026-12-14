@@ -69,8 +69,14 @@ data on that: it counts keys never let go.
   app id are `kvmdeck`. GNOME goes by a desktop entry matched on that class instead (the window library of
   GNOME 46 has no function left that reads a window's own icon), so `kvmdeck view` keeps a hidden entry and
   the picture in the user's data folder. The tests show the window carrying the icon and the class, and the
-  entry being valid and found by the desktop's own library. Not yet seen: the icon in a real dock, and
-  anything at all on a Wayland desktop, where the entry is the only way.
+  entry being valid and found by the desktop's own library.
+  *Seen on a real desktop on 2026-12-13 (GNOME 46 on X11, Ubuntu's dock), with the released `0.1.2-dev`: a
+  window with kvmdeck's class was read back from the dock as `kvmdeck` with the icon, and the owner saw it on
+  the real window. On the first run there the icon was missing on the first two tries and showed some minutes
+  later, with nothing changed in between; the cause was not established. GNOME Shell reads a new entry about
+  five seconds after it is written (`DEFAULT_TIMEOUT_SECONDS` in its `shell-app-cache.c`), and by its source
+  it then looks again at windows that are already open; that was not watched happening. Not yet seen:
+  anything at all on a Wayland desktop, where the entry is the only way.*
 
 ## Open
 

@@ -134,9 +134,9 @@ entry". So `kvmdeck view` keeps two small files in your own data folder (`$XDG_D
 ```
 
 The entry starts nothing and is hidden from the list of programs: kvmdeck is still run from a terminal.
-The very first window may still show a plain icon, if the desktop had not yet noticed the new entry: close
-it and open it again. Delete the two files if you do not want them; the next `kvmdeck view` writes them
-again.
+The very first window may show a plain icon at first: GNOME reads a new entry about five seconds after it
+is written. If the icon has not appeared a little after that, close the window and open it again. Delete
+the two files if you do not want them; the next `kvmdeck view` writes them again.
 
 The drawing is this project's own: `assets/icon.svg`, made by `assets/make-icon.py`.
 
