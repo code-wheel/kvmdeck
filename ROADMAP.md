@@ -61,6 +61,16 @@ data on that: it counts keys never let go.
 - **A character we cannot type stops the whole text.** Nothing is dropped silently.
 - **No key is left down.** Stopped part-way (Ctrl+C, or asked to end), kvmdeck lets go of what it holds.
 - **Apache-2.0.** The client is written from the documented interface. It holds no code from the server.
+- **The title bar says only what is out of the ordinary.** Said in full it runs to over a hundred
+  letters. When all is well it is the KVM's name and the pictures a second; each thing that is not as it
+  should be adds a part. `--full-title` says everything, and the window's tests use it to read the window's
+  state.
+- **The icon reaches a desktop two ways.** The window carries it (`_NET_WM_ICON` on X11), and its class and
+  app id are `kvmdeck`. GNOME goes by a desktop entry matched on that class instead (the window library of
+  GNOME 46 has no function left that reads a window's own icon), so `kvmdeck view` keeps a hidden entry and
+  the picture in the user's data folder. The tests show the window carrying the icon and the class, and the
+  entry being valid and found by the desktop's own library. Not yet seen: the icon in a real dock, and
+  anything at all on a Wayland desktop, where the entry is the only way.
 
 ## Open
 
@@ -138,7 +148,7 @@ data on that: it counts keys never let go.
    (`/streamer/stream`, as uStreamer sends it): one thread only reads, so pictures never pile up unread, and
    the newest is drawn. **Stills** (`/api/streamer/snapshot`), asked for one after another. A way the KVM
    does not have, or that never shows a picture in three tries, is given up on, and the title and the
-   terminal say why. The title also shows pictures a second and megabits a second.
+   terminal say why. The title also shows pictures a second and, with `--full-title`, megabits a second.
    Two things about GL.iNet KVMs, both read in their open server code and both done by their own web page
    before it uses these routes, and so by us (`set_params?gl_webrtc=false&video_format=0`). By default the
    KVM runs its own video pipeline for its web page, and while that is on the standard video program is

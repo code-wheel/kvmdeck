@@ -4,7 +4,7 @@
 #   bash e2e/view-test.sh
 set -u
 cd "$(dirname "$0")/.."
-for tool in xvfb-run xdotool xwininfo python3 zenity xclip; do
+for tool in xvfb-run xdotool xwininfo xprop python3 zenity xclip; do
   command -v "$tool" >/dev/null || { echo "view-test: needs $tool"; exit 1; }
 done
 python3 -c "from PIL import ImageGrab" 2>/dev/null || { echo "view-test: needs python3 with PIL (python3-pil)"; exit 1; }
