@@ -1,5 +1,7 @@
 # kvmdeck
 
+<img src="assets/icon-256.png" width="72" align="right" alt="kvmdeck's icon: two screens, one in front of the other">
+
 Reach a computer through a PiKVM-style remote KVM, with no browser.
 
 First target: the GL.iNet Comet, on Linux. Its maker ships desktop apps for Windows and macOS. On Linux
@@ -14,8 +16,13 @@ issues, not with them.
 - **Works today:** sign in; a window with the far screen's picture and your keyboard and mouse; type text;
   tap keys by name; let go of stuck keys.
 - **The picture is the KVM's H.264 video** when it has that, else its run of JPEGs, else one still after
-  another. The title bar says which you have, how many pictures a second, how many megabits a second, and
-  why a better way is not in use. See [ROADMAP.md](ROADMAP.md).
+  another. See [ROADMAP.md](ROADMAP.md).
+- **The title bar is short when all is well:** the KVM's name and how many pictures a second. It grows a
+  part for each thing that is not as it should be: a plainer way of getting the picture is in use (and
+  why), the keyboard is elsewhere, the connection dropped, the clipboard cannot be shared. `--full-title`
+  says everything there all the time: the picture's size, how it comes, megabits a second.
+- **The window has its own icon**, so you can pick it out in a dock or a list of windows. See "The icon"
+  below for the two small files that takes on some desktops.
 - **If the connection drops, the window stays** and gets it back by itself.
 - **If the far computer sends no picture** (its screen is asleep, off, or unplugged), the window says so in
   its title and in the terminal, stays dark, and shows the picture when it comes back. A key pressed in the
@@ -64,6 +71,7 @@ kvmdeck login HOST          # asks for the KVM's password, once
 kvmdeck view HOST           # a window on the far computer: its picture, your keyboard and mouse
 kvmdeck view HOST --clipboard you@far-computer   # the same, with a shared clipboard (see below)
 kvmdeck view HOST --picture stills   # hold the picture to a plainer way (h264, jpeg or stills) if a better one misbehaves
+kvmdeck view HOST --full-title   # say everything in the title bar, not only what is out of the ordinary
 kvmdeck type HOST "hello"   # types on the far computer
 kvmdeck key HOST Enter      # taps keys by name
 kvmdeck key HOST ControlLeft+AltLeft+Delete   # presses keys together
@@ -110,7 +118,27 @@ kvmdeck starts that helper itself over ssh. For that:
 - a desktop session is running there.
 
 The setting is remembered, so next time plain `kvmdeck view HOST` shares again. `--no-clipboard` switches it
-off. The title bar says `clipboard shared`, or why it is not.
+off. The title bar says why if the clipboard cannot be shared (and `clipboard shared` when it can, with
+`--full-title`).
+
+## The icon
+
+The window carries its icon itself, and on many desktops that is all it takes. Recent GNOME does not look
+at a window's own icon: it shows the icon of the program a window belongs to, which it finds in a "desktop
+entry". So `kvmdeck view` keeps two small files in your own data folder (`$XDG_DATA_HOME`, or
+`~/.local/share`), and says so in the terminal the one time it writes them:
+
+```
+~/.local/share/applications/kvmdeck.desktop
+~/.local/share/icons/hicolor/256x256/apps/kvmdeck.png
+```
+
+The entry starts nothing and is hidden from the list of programs: kvmdeck is still run from a terminal.
+The very first window may still show a plain icon, if the desktop had not yet noticed the new entry: close
+it and open it again. Delete the two files if you do not want them; the next `kvmdeck view` writes them
+again.
+
+The drawing is this project's own: `assets/icon.svg`, made by `assets/make-icon.py`.
 
 It carries text only, any text. While the window is open, text you copy on either computer goes to the
 other one, passwords included. It travels inside ssh.

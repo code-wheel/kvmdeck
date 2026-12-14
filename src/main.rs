@@ -1,6 +1,7 @@
 //! kvmdeck: a native client for PiKVM-style remote KVMs. It signs in, sends keys, and opens a window on the far computer.
 
 mod conn;
+mod desktop;
 mod input;
 mod keys;
 mod probe;
@@ -27,6 +28,9 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
       --no-clipboard            stop sharing the clipboard, and forget the setting
       --picture WAY             get the picture this way and no better: h264 (the default: best first), jpeg,
                                 or stills. For when a better way misbehaves on your KVM.
+      --full-title              say everything in the title bar: the picture's size, how it comes, megabits a
+                                second, where the keyboard goes. Without it the title is the KVM's name and
+                                the pictures a second, plus whatever is not as it should be.
   kvmdeck report HOST           look at how the KVM's picture really behaves, and say it in a few lines
       --type-it                 also type the report on the far computer (into whatever has the keyboard
                                 there), for when nothing can be copied across
@@ -112,6 +116,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
         Some(other) => return Err(format!("--picture takes h264, jpeg or stills, not {other:?}")),
     };
     let show_password = take_switch(&mut args, "--show-password");
+    let full_title = take_switch(&mut args, "--full-title");
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     // The text to type may itself start with "--", so only the words before it are checked for stray options.
     let checked = if words.first() == Some(&"type") { &words[..words.len().min(2)] } else { &words[..] };
@@ -159,7 +164,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
                 kvm.set_clipboard(Some(command))?;
             }
             let clipboard = kvm.clipboard();
-            view::run(kvm, clipboard, skip_ways)
+            view::run(kvm, clipboard, skip_ways, full_title)
         }
         ["update"] => update::run(),
         ["report", host] => report::run(host, type_it, &STOP),

@@ -86,15 +86,24 @@ impl Window {
     }
 
     /// Start the program and find its window, without waiting for a picture in it.
+    ///
+    /// These tests read the window's state off its title bar, so they ask for the title that says everything.
     fn start(fake: &Fake, settings: &std::path::Path, more: &[&str]) -> Window {
+        Window::launch(fake, settings, &[&["--full-title"], more].concat())
+    }
+
+    /// The same, with only the options given: the title is then the short one a person gets.
+    fn launch(fake: &Fake, settings: &std::path::Path, options: &[&str]) -> Window {
         assert!(
             std::env::var("KVMDECK_PRIVATE_SCREEN").is_ok(),
             "this test makes real key presses and mouse clicks: run it with `bash e2e/view-test.sh`, which gives it a private screen"
         );
         let child = Command::new(env!("CARGO_BIN_EXE_kvmdeck"))
             .args(["view", &fake.host()])
-            .args(more)
+            .args(options)
             .env("XDG_CONFIG_HOME", settings)
+            // The icon and its desktop entry go under here, not into the real home of whoever runs the tests.
+            .env("XDG_DATA_HOME", settings.join("share"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -747,4 +756,83 @@ fn video_marked_as_a_comets_plays_steadily() {
     assert!(!title.contains("(no "), "no way of getting the picture should have been given up on: {title}");
     let seen = fake.seen.lock().unwrap();
     assert_eq!(seen.key_frames_asked, 0, "the decoder should never have lost its place and needed a key frame");
+}
+
+/// The short title: "kvmdeck: HOST  |  N pictures a second", then `rest`. Gives N.
+fn short_title(title: &str, host: &str, rest: &str) -> Option<u32> {
+    title.strip_prefix(&format!("kvmdeck: {host}  |  "))?.strip_suffix(rest)?.strip_suffix(" pictures a second")?.parse().ok()
+}
+
+#[test]
+#[ignore = "makes real key presses and mouse clicks: run it with e2e/view-test.sh"]
+fn with_no_option_the_title_is_short_when_all_is_well_and_says_what_is_not() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let window = Window::launch(&fake, &dir, &[]);
+    let host = fake.host();
+
+    // The keyboard is not here yet, and that is not as it should be: the title says so, and nothing more.
+    wait_for("the short title, saying the keyboard is elsewhere", 15, || {
+        short_title(&window.title(), &host, "  |  click here to use the far computer").is_some_and(|rate| rate > 0)
+    });
+
+    // With the keyboard here all is well: the KVM's name and the pictures a second, and that is the whole title.
+    xdo(&["windowfocus", "--sync", &window.id]);
+    wait_for("the short title, with nothing more to say", 5, || xdo(&["getwindowfocus"]) == window.id && short_title(&window.title(), &host, "").is_some());
+    let title = window.title();
+    assert!(short_title(&title, &host, "").is_some_and(|rate| rate > 0), "the picture should be coming: {title}");
+    for left_out in ["Mbit/s", "live H.264", "800x600", "go to the far computer", "clipboard"] {
+        assert!(!title.contains(left_out), "the short title should leave out {left_out:?}: {title}");
+    }
+
+    // It is the same window underneath: a key pressed in it reaches the far computer.
+    let before = keys(&fake).len();
+    window.input(&["key", "a"]);
+    wait_for("the key to reach the far computer", 5, || keys(&fake).len() == before + 2);
+    assert_eq!(keys(&fake)[before..], [key("KeyA", true), key("KeyA", false)]);
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn the_window_carries_its_icon_and_its_name_and_the_desktop_entry_is_put_in_place_once() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let share = dir.join("share");
+    let (entry, icon) = (share.join("applications/kvmdeck.desktop"), share.join("icons/hicolor/256x256/apps/kvmdeck.png"));
+    let said_on_ending = |window: &mut Window| {
+        window.child.kill().unwrap();
+        window.child.wait().unwrap();
+        let mut said = String::new();
+        std::io::Read::read_to_string(window.child.stderr.as_mut().unwrap(), &mut said).unwrap();
+        said
+    };
+
+    let mut window = Window::open(&fake, &dir);
+    let property = |window: &Window, args: &[&str]| {
+        let out = Command::new("xprop").args(["-id", &window.id]).args(args).output().expect("xprop is needed for this test");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    // The name a desktop matches the entry by.
+    assert_eq!(property(&window, &["WM_CLASS"]), r#"WM_CLASS(STRING) = "kvmdeck", "kvmdeck""#);
+    // The icon the window itself carries: the first two numbers of it are its width and height (xprop counts
+    // eight bytes a number here, so sixteen bytes is those two).
+    assert_eq!(property(&window, &["-len", "16", "32c", "_NET_WM_ICON"]), "_NET_WM_ICON(CARDINAL) = 256, 256");
+
+    // The entry, for the desktops that do not look at the window's own icon, and the picture it names.
+    assert_eq!(std::fs::read(&icon).unwrap(), include_bytes!("../assets/icon-256.png"));
+    let text = std::fs::read_to_string(&entry).unwrap();
+    for line in ["[Desktop Entry]", "Name=kvmdeck", "StartupWMClass=kvmdeck", "NoDisplay=true", &format!("Icon={}", icon.display())] {
+        assert!(text.lines().any(|l| l == line), "the entry should have the line {line:?}: {text}");
+    }
+    let said = said_on_ending(&mut window);
+    assert!(said.contains(&format!("kvmdeck: put its icon where a desktop looks for one: {} and {}", entry.display(), icon.display())), "{said}");
+    drop(window);
+
+    // The next window finds them there: it writes nothing and says nothing about it.
+    let written = std::fs::metadata(&entry).unwrap().modified().unwrap();
+    let mut window = Window::open(&fake, &dir);
+    assert_eq!(property(&window, &["-len", "16", "32c", "_NET_WM_ICON"]), "_NET_WM_ICON(CARDINAL) = 256, 256");
+    let said = said_on_ending(&mut window);
+    assert!(!said.contains("icon"), "the second window should have nothing to say about the icon: {said}");
+    assert_eq!(std::fs::metadata(&entry).unwrap().modified().unwrap(), written, "the entry should not have been written again");
 }

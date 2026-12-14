@@ -526,9 +526,70 @@ struct App {
     ended: Option<String>,
     /// The shared clipboard, when one is set up: working, or why not.
     clipboard: Option<Result<(), String>>,
+    /// Say everything in the title bar, not only what is out of the ordinary.
+    full_title: bool,
 }
 
 const BAR: u32 = 0x0020_2020;
+
+/// The best way of getting the picture, as the title names it. Nothing needs saying about it when it is in use.
+const BEST: &str = "live H.264";
+
+/// What the title bar says.
+///
+/// Said in full it is everything: the picture's size, how many a second, how it comes, how much data it
+/// takes, why a better way is not in use, where the keyboard goes, and the clipboard. That is more than a
+/// title bar holds. So unless it is asked for (`--full-title`), whatever is as it should be is left out:
+/// when all is well the title is the KVM's name and the pictures a second, and it grows a part for each
+/// thing that is not as it should be.
+struct Title<'a> {
+    host: &'a str,
+    full: bool,
+    /// The picture's width and height, once there is one.
+    size: Option<(u32, u32)>,
+    rate: u32,
+    source: &'a str,
+    megabits: f64,
+    given_up: &'a [String],
+    trouble: Option<&'a str>,
+    dropped: bool,
+    focused: bool,
+    clipboard: Option<&'a Result<(), String>>,
+}
+
+impl Title<'_> {
+    fn text(&self) -> String {
+        let picture = match (self.size, self.trouble) {
+            (_, Some(why)) if why.starts_with(conn::NO_SIGNAL) => why.to_string(),
+            (_, Some(why)) => format!("no picture: {why}"),
+            (Some((width, height)), None) => {
+                let why_not_better = if self.given_up.is_empty() { String::new() } else { format!(" ({})", self.given_up.join("; ")) };
+                if self.full {
+                    format!("{width}x{height}, {} pictures a second, {}, {:.1} Mbit/s{why_not_better}", self.rate, self.source, self.megabits)
+                } else if self.source == BEST && self.given_up.is_empty() {
+                    format!("{} pictures a second", self.rate)
+                } else {
+                    // A plainer way is in use, asked for or fallen back to: that explains a slow picture, so say it.
+                    format!("{} pictures a second, {}{why_not_better}", self.rate, self.source)
+                }
+            }
+            (None, None) => "waiting for the first picture".to_string(),
+        };
+        let mut parts = vec![format!("kvmdeck: {}", self.host), picture];
+        match (self.dropped, self.focused) {
+            (true, _) => parts.push("connection lost, trying again".to_string()),
+            (false, false) => parts.push("click here to use the far computer".to_string()),
+            (false, true) if self.full => parts.push("keyboard and mouse go to the far computer".to_string()),
+            (false, true) => {}
+        }
+        match self.clipboard {
+            Some(Err(why)) => parts.push(format!("clipboard not shared: {why}")),
+            Some(Ok(())) if self.full => parts.push("clipboard shared".to_string()),
+            Some(Ok(())) | None => {}
+        }
+        parts.join("  |  ")
+    }
+}
 
 impl App {
     fn send(&self, text: String) {
@@ -562,26 +623,20 @@ impl App {
 
     fn retitle(&self) {
         let Some(window) = &self.window else { return };
-        let picture = match (&self.frame, &self.trouble) {
-            (_, Some(why)) if why.starts_with(conn::NO_SIGNAL) => why.clone(),
-            (_, Some(why)) => format!("no picture: {why}"),
-            (Some(frame), None) => {
-                let why_not_better = if self.given_up.is_empty() { String::new() } else { format!(" ({})", self.given_up.join("; ")) };
-                format!("{}x{}, {} pictures a second, {}, {:.1} Mbit/s{why_not_better}", frame.width, frame.height, self.rate, self.source, self.megabits)
-            }
-            (None, None) => "waiting for the first picture".to_string(),
+        let title = Title {
+            host: &self.host,
+            full: self.full_title,
+            size: self.frame.as_ref().map(|frame| (frame.width, frame.height)),
+            rate: self.rate,
+            source: self.source,
+            megabits: self.megabits,
+            given_up: &self.given_up,
+            trouble: self.trouble.as_deref(),
+            dropped: self.dropped.is_some(),
+            focused: self.focused,
+            clipboard: self.clipboard.as_ref(),
         };
-        let keys = match (&self.dropped, self.focused) {
-            (Some(_), _) => "connection lost, trying again",
-            (None, true) => "keyboard and mouse go to the far computer",
-            (None, false) => "click here to use the far computer",
-        };
-        let clipboard = match &self.clipboard {
-            None => String::new(),
-            Some(Ok(())) => "  |  clipboard shared".to_string(),
-            Some(Err(why)) => format!("  |  clipboard not shared: {why}"),
-        };
-        window.set_title(&format!("kvmdeck: {}  |  {picture}  |  {keys}{clipboard}", self.host));
+        window.set_title(&title.text());
     }
 
     fn place_picture(&mut self) {
@@ -634,7 +689,17 @@ impl ApplicationHandler<Wake> for App {
         if self.window.is_some() {
             return;
         }
-        let attributes = Window::default_attributes().with_title(format!("kvmdeck: {}", self.host)).with_inner_size(LogicalSize::new(1280.0, 720.0));
+        // The window carries its own icon, for the desktops that look at it, and the name a desktop entry is
+        // matched by, for those that do not (see desktop.rs).
+        let icon = winit::window::Icon::from_rgba(crate::desktop::ICON_RGBA.to_vec(), crate::desktop::ICON_SIZE, crate::desktop::ICON_SIZE).ok();
+        let attributes =
+            Window::default_attributes().with_title(format!("kvmdeck: {}", self.host)).with_inner_size(LogicalSize::new(1280.0, 720.0)).with_window_icon(icon);
+        #[cfg(target_os = "linux")]
+        let attributes = {
+            use winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
+            let attributes = WindowAttributesExtX11::with_name(attributes, crate::desktop::NAME, crate::desktop::NAME);
+            WindowAttributesExtWayland::with_name(attributes, crate::desktop::NAME, crate::desktop::NAME)
+        };
         let made = event_loop.create_window(attributes).map_err(|e| e.to_string()).and_then(|window| {
             let window = Arc::new(window);
             let context = softbuffer::Context::new(window.clone()).map_err(|e| e.to_string())?;
@@ -819,9 +884,17 @@ impl ApplicationHandler<Wake> for App {
 ///
 /// `clipboard`: the command that starts the clipboard helper on the far computer, when sharing is set up.
 /// `skip_ways`: how many of the better ways of getting the picture to leave untried (0: none).
-pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize) -> Result<(), String> {
+/// `full_title`: say everything in the title bar, not only what is out of the ordinary.
+pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize, full_title: bool) -> Result<(), String> {
     if !kvm.knows_certificate() {
         return Err(kvm.not_known());
+    }
+    // Before anything else, so that a desktop has had a moment to notice a new entry by the time the window opens.
+    // The icon is an extra: without it the window works all the same.
+    match crate::desktop::settle() {
+        Ok(Some((entry, icon))) => eprintln!("kvmdeck: put its icon where a desktop looks for one: {} and {}", entry.display(), icon.display()),
+        Ok(None) => {}
+        Err(why) => eprintln!("kvmdeck: its icon is not in place for the desktop ({why}); the window works without it"),
     }
     let (host, kvm) = (kvm.host.clone(), Arc::new(kvm));
     let (socket, _) = kvm.channel(true)?;
@@ -858,6 +931,7 @@ pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize) -> Result<(), 
         dropped: None,
         ended: None,
         clipboard: None,
+        full_title,
     };
     // The shared clipboard is an extra: if it cannot start, the window works all the same and says why.
     let wake = event_loop.create_proxy();
@@ -885,5 +959,93 @@ pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize) -> Result<(), 
     match app.ended.take() {
         Some(why) => Err(why),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A title when all is well: the best picture, at full speed, with the keyboard here.
+    fn well<'a>() -> Title<'a> {
+        Title {
+            host: "office-kvm",
+            full: false,
+            size: Some((2560, 1440)),
+            rate: 60,
+            source: BEST,
+            megabits: 1.04,
+            given_up: &[],
+            trouble: None,
+            dropped: false,
+            focused: true,
+            clipboard: None,
+        }
+    }
+
+    #[test]
+    fn when_all_is_well_the_title_is_the_name_and_the_pictures_a_second() {
+        assert_eq!(well().text(), "kvmdeck: office-kvm  |  60 pictures a second");
+        // A clipboard that is shared is as it should be, so it adds nothing either.
+        assert_eq!(Title { clipboard: Some(&Ok(())), ..well() }.text(), "kvmdeck: office-kvm  |  60 pictures a second");
+    }
+
+    #[test]
+    fn the_title_grows_a_part_for_each_thing_that_is_not_as_it_should_be() {
+        assert_eq!(Title { focused: false, ..well() }.text(), "kvmdeck: office-kvm  |  60 pictures a second  |  click here to use the far computer");
+        assert_eq!(Title { dropped: true, ..well() }.text(), "kvmdeck: office-kvm  |  60 pictures a second  |  connection lost, trying again");
+        // A dropped connection matters more than where the keyboard is.
+        assert_eq!(Title { dropped: true, focused: false, ..well() }.text(), "kvmdeck: office-kvm  |  60 pictures a second  |  connection lost, trying again");
+        let broken = Err("no such computer".to_string());
+        assert_eq!(
+            Title { clipboard: Some(&broken), ..well() }.text(),
+            "kvmdeck: office-kvm  |  60 pictures a second  |  clipboard not shared: no such computer"
+        );
+        assert_eq!(
+            Title { focused: false, clipboard: Some(&broken), ..well() }.text(),
+            "kvmdeck: office-kvm  |  60 pictures a second  |  click here to use the far computer  |  clipboard not shared: no such computer"
+        );
+    }
+
+    #[test]
+    fn a_plainer_way_of_getting_the_picture_is_named_with_why() {
+        // Asked for: it is named, with nothing to explain.
+        assert_eq!(Title { source: "live JPEG", rate: 30, ..well() }.text(), "kvmdeck: office-kvm  |  30 pictures a second, live JPEG");
+        // Fallen back to: the reasons follow, as they do in the full title.
+        let given_up = ["no H.264: no frames came".to_string(), "no JPEG: the run ended".to_string()];
+        assert_eq!(
+            Title { source: "stills", rate: 4, given_up: &given_up, ..well() }.text(),
+            "kvmdeck: office-kvm  |  4 pictures a second, stills (no H.264: no frames came; no JPEG: the run ended)"
+        );
+    }
+
+    #[test]
+    fn no_picture_is_said_the_same_way_short_or_in_full() {
+        let asleep = format!("{}: its screen is asleep, off, or unplugged. A key pressed here may wake it (Shift is a safe one)", conn::NO_SIGNAL);
+        for full in [false, true] {
+            let keys = if full { "  |  keyboard and mouse go to the far computer" } else { "" };
+            // Whether or not an earlier picture is still held, the trouble is what is said.
+            for size in [None, Some((2560, 1440))] {
+                assert_eq!(Title { full, size, trouble: Some(&asleep), ..well() }.text(), format!("kvmdeck: office-kvm  |  {asleep}{keys}"));
+                assert_eq!(
+                    Title { full, size, trouble: Some("the KVM has no picture right now"), ..well() }.text(),
+                    format!("kvmdeck: office-kvm  |  no picture: the KVM has no picture right now{keys}")
+                );
+            }
+            assert_eq!(Title { full, size: None, ..well() }.text(), format!("kvmdeck: office-kvm  |  waiting for the first picture{keys}"));
+        }
+    }
+
+    #[test]
+    fn the_full_title_says_everything() {
+        assert_eq!(
+            Title { full: true, clipboard: Some(&Ok(())), ..well() }.text(),
+            "kvmdeck: office-kvm  |  2560x1440, 60 pictures a second, live H.264, 1.0 Mbit/s  |  keyboard and mouse go to the far computer  |  clipboard shared"
+        );
+        let given_up = ["no H.264: no frames came".to_string()];
+        assert_eq!(
+            Title { full: true, focused: false, source: "live JPEG", rate: 30, megabits: 12.26, given_up: &given_up, ..well() }.text(),
+            "kvmdeck: office-kvm  |  2560x1440, 30 pictures a second, live JPEG, 12.3 Mbit/s (no H.264: no frames came)  |  click here to use the far computer"
+        );
     }
 }
