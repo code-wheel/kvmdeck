@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The window's end-to-end tests, on a private hidden screen (Xvfb): the real `kvmdeck view`, real key
 # presses and mouse clicks, a stand-in KVM. Nothing shows on your desktop and nothing is typed into it.
+# Also e2e/one-command.sh's tests, which watch the window on a hidden screen of the script's own.
 #   bash e2e/view-test.sh
 set -u
 cd "$(dirname "$0")/.."
@@ -14,4 +15,4 @@ cargo build --release || exit 1
 # The tests refuse to run without KVMDECK_PRIVATE_SCREEN.
 env -u WAYLAND_DISPLAY xvfb-run -a -s "-screen 0 800x600x24" sh -c '
   KVMDECK_FAR_DISPLAY=$DISPLAY KVMDECK_FAR_XAUTHORITY=$XAUTHORITY KVMDECK_PRIVATE_SCREEN=1 \
-    exec xvfb-run -a -s "-screen 0 1600x900x24" cargo test --release --test view -- --ignored --test-threads 1' 
+    exec xvfb-run -a -s "-screen 0 1600x900x24" cargo test --release --test view --test one_command -- --ignored --test-threads 1'

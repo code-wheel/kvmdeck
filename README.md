@@ -164,6 +164,12 @@ bash e2e/live.sh HOST        # the live suite, run on the computer the KVM contr
 character, and which keys were never let go. It works for anything that types through the KVM, a web page
 and a person included. If your KVM's web page drops or repeats keys, it can show you which ones.
 
+`e2e/one-command.sh HOST 'COMMAND'` types one command into a terminal on the far computer, for when nothing
+but the KVM reaches it. It watches the far screen on a hidden screen of its own and asks before each step:
+is this the desktop, unlocked, with nobody at it; did a terminal come up at an empty prompt; is the command
+done. It stops at anything it did not expect, then closes the terminal and checks the far screen is as it
+was found. It types on someone's computer, so run it only when that computer's owner has said yes.
+
 ## Builds and releases
 
 Every pull request, and every commit on `main`, is checked on GitHub (`.github/workflows/ci.yml`): formatting,
