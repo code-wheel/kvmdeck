@@ -61,8 +61,7 @@
       "paths": [
         ".github/workflows/**"
       ],
-      "allowable": "flag",
-      "reason": "workflows run with the repository secrets; they change with a reason from a person (--allow), never as a side effect of a change"
+      "reason": "workflows run with the repository secrets; change them in a separate, reviewed change"
     },
     {
       "name": "registry-config-frozen",
