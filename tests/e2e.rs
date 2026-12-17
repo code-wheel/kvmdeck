@@ -92,7 +92,9 @@ fn a_wrong_password_keeps_nothing() {
 #[test]
 fn nothing_is_sent_to_a_kvm_never_signed_in_to() {
     let (fake, dir) = (Fake::start(Mode::Normal), settings());
-    for args in [vec!["type", "HOST", "a"], vec!["key", "HOST", "Enter"], vec!["release", "HOST"], vec!["keep", "HOST"]] {
+    for args in
+        [vec!["type", "HOST", "a"], vec!["key", "HOST", "Enter"], vec!["release", "HOST"], vec!["keep", "HOST"], vec!["look", "HOST", "/nonexistent/look.jpg"]]
+    {
         let args: Vec<String> = args.iter().map(|a| a.replace("HOST", &fake.host())).collect();
         let (code, said) = kvmdeck(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), None);
         assert_eq!(code, 1, "{said}");
@@ -171,6 +173,53 @@ fn every_use_of_the_kvm_tells_it_the_sign_in_is_in_use() {
     assert_eq!(fake.seen.lock().unwrap().still_here, 1, "it should say once that the sign-in is in use");
     sleep_until(signed_at + lasts + Duration::from_millis(500));
     assert!(signed_in(&fake, &dir), "the sign-in ran out though the KVM was used in time");
+}
+
+#[test]
+fn look_writes_one_picture_of_the_far_screen_for_you_only_and_touches_nothing() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let file = dir.join("far.jpg");
+    std::fs::write(&file, "an older look").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (code, said) = kvmdeck(&dir, &["look", &fake.host(), file.to_str().unwrap()], None);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(std::fs::read(&file).unwrap(), picture(), "the file should hold the KVM's picture as it gave it");
+    assert!(said.contains(&format!("{}x{}", PICTURE_SIZE.0, PICTURE_SIZE.1)), "it should say the picture's size: {said}");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "it shows someone's screen: for its owner only");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with("far.jpg.")).collect();
+    assert!(leftovers.is_empty(), "nothing half-written may be left beside it: {leftovers:?}");
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen.pictures_served, 1);
+    assert!(seen.all.is_empty() && seen.events.is_empty(), "a look presses nothing");
+    assert_eq!(seen.sessions_opened, 0, "a look opens no live channel: that would let go of keys held on the far computer");
+    assert!(seen.params_set.is_empty(), "a look leaves the KVM's video as it is, for a web page open on it");
+}
+
+#[test]
+fn look_says_plainly_when_there_is_no_picture_or_no_sign_in_and_writes_nothing() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let file = dir.join("far.jpg");
+    fake.signal.store(false, Ordering::SeqCst);
+    // A Comet left on its own video (as a look leaves it) does not say why it has no picture.
+    let (code, said) = kvmdeck(&dir, &["look", &fake.host(), file.to_str().unwrap()], None);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("the KVM has no picture right now") && said.contains("may be asleep"), "{said}");
+    assert!(!file.exists(), "no picture, no file");
+    // One running its standard video (a PiKVM, or a Comet a window has used) says, and so does the look.
+    fake.own_pipeline.store(false, Ordering::SeqCst);
+    let (code, said) = kvmdeck(&dir, &["look", &fake.host(), file.to_str().unwrap()], None);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("the far computer sends no picture: its screen is asleep, off, or unplugged"), "{said}");
+    assert!(!file.exists(), "no picture, no file");
+
+    fake.signal.store(true, Ordering::SeqCst);
+    fake.token_good.store(false, Ordering::SeqCst);
+    let (code, said) = kvmdeck(&dir, &["look", &fake.host(), file.to_str().unwrap()], None);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("sign-in has run out") && said.contains("kvmdeck login"), "{said}");
+    assert!(!file.exists());
 }
 
 #[test]

@@ -72,6 +72,7 @@ kvmdeck view HOST           # a window on the far computer: its picture, your ke
 kvmdeck view HOST --clipboard you@far-computer   # the same, with a shared clipboard (see below)
 kvmdeck view HOST --picture stills   # hold the picture to a plainer way (h264, jpeg or stills) if a better one misbehaves
 kvmdeck view HOST --full-title   # say everything in the title bar, not only what is out of the ordinary
+kvmdeck look HOST far.jpg   # one picture of the far screen, into a file only you can read
 kvmdeck type HOST "hello"   # types on the far computer
 kvmdeck key HOST Enter      # taps keys by name
 kvmdeck key HOST ControlLeft+AltLeft+Delete   # presses keys together

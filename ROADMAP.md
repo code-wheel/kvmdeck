@@ -176,6 +176,10 @@ data on that: it counts keys never let go.
    page while kvmdeck is in use. A way that connects and shows nothing for 10 seconds is given up on,
    with what was seen. `--picture jpeg` or
    `--picture stills` holds the window to a plainer way by hand.
+   **One look, for a script or an agent:** `kvmdeck look HOST FILE` writes one still, the KVM's own JPEG, to a
+   file only its owner can read. It opens no live channel and changes none of the KVM's video settings, so
+   no key is let go and a web page open on the same KVM keeps its picture. A Comet's still is pale (it is
+   limited range, read as full range); text on it reads well enough. *Built against the stand-in server.*
    **When the far computer sends the KVM no picture** (its screen asleep, off, or unplugged), every one of
    these ways is up and has nothing to give. That happened on a real Comet: the report showed
    `source: {"online":false,"real_resolution":"no_signal"}`, no frames, 502 for the run of JPEGs and no

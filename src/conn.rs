@@ -27,6 +27,8 @@ pub const SIGNED_OUT: &str = "the sign-in has run out";
 
 /// How every "the far computer is sending the KVM no picture" message begins, and the reasons there can be.
 pub const NO_SIGNAL: &str = "the far computer sends no picture";
+/// What a still's 503 means, as far as the KVM says.
+pub const NO_PICTURE: &str = "the KVM has no picture right now";
 pub const NO_SIGNAL_WHY: &str = "the far computer sends no picture: its screen is asleep, off, or unplugged";
 
 /// What a KVM's account of its video (`/api/streamer`) says about the picture coming in from the far
@@ -253,7 +255,7 @@ impl Kvm {
         let reply = match self.agent().get(&url).set("Cookie", &format!("auth_token={}", self.token()?)).call() {
             Ok(reply) => reply,
             Err(ureq::Error::Status(401 | 403, _)) => return Err(format!("{SIGNED_OUT}. Run: kvmdeck login {}", self.host)),
-            Err(ureq::Error::Status(503, _)) => return Err("the KVM has no picture right now".into()),
+            Err(ureq::Error::Status(503, _)) => return Err(NO_PICTURE.into()),
             Err(ureq::Error::Status(code, _)) => return Err(format!("the KVM answered {code} when asked for a picture")),
             Err(e) => return Err(format!("cannot reach {}: {e}", self.host)),
         };
