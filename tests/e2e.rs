@@ -92,7 +92,9 @@ fn a_wrong_password_keeps_nothing() {
 #[test]
 fn nothing_is_sent_to_a_kvm_never_signed_in_to() {
     let (fake, dir) = (Fake::start(Mode::Normal), settings());
-    for args in [vec!["type", "HOST", "a"], vec!["key", "HOST", "Enter"], vec!["release", "HOST"], vec!["keep", "HOST"]] {
+    for args in
+        [vec!["type", "HOST", "a"], vec!["key", "HOST", "Enter"], vec!["release", "HOST"], vec!["keep", "HOST"], vec!["look", "HOST", "/nonexistent/look.jpg"]]
+    {
         let args: Vec<String> = args.iter().map(|a| a.replace("HOST", &fake.host())).collect();
         let (code, said) = kvmdeck(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), None);
         assert_eq!(code, 1, "{said}");
@@ -171,6 +173,81 @@ fn every_use_of_the_kvm_tells_it_the_sign_in_is_in_use() {
     assert_eq!(fake.seen.lock().unwrap().still_here, 1, "it should say once that the sign-in is in use");
     sleep_until(signed_at + lasts + Duration::from_millis(500));
     assert!(signed_in(&fake, &dir), "the sign-in ran out though the KVM was used in time");
+}
+
+/// The dots of a JPEG, as any JPEG reader gives them.
+fn dots(jpeg: &[u8]) -> Vec<u8> {
+    zune_jpeg::JpegDecoder::new(jpeg).decode().unwrap()
+}
+
+/// How far apart two pictures are, on average, in shades of 255.
+fn apart(a: &[u8], b: &[u8]) -> f64 {
+    assert_eq!(a.len(), b.len(), "pictures of different sizes");
+    a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.len() as f64
+}
+
+#[test]
+fn look_writes_the_far_screen_in_its_own_colours_for_you_only_and_presses_nothing() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let file = dir.join("far.jpg");
+    std::fs::write(&file, "an older look").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    // As a Comet starts out: showing its own video for its web page, which has no stills to give.
+    let (code, said) = kvmdeck(&dir, &["look", &fake.host(), file.to_str().unwrap()], None);
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains(&format!("{}x{}", PICTURE_SIZE.0, PICTURE_SIZE.1)), "it should say the picture's size: {said}");
+    assert!(said.contains("switched to its standard video for this look, and back"), "it should say it switched: {said}");
+    let (written, as_sent, screen) = (dots(&std::fs::read(&file).unwrap()), dots(&picture()), screen_rgb(false));
+    assert!(apart(&as_sent, &screen) > 8.0, "the KVM's still should be pale, as a Comet's is, or this proves nothing");
+    assert!(apart(&written, &screen) < 3.0, "the file should show the far screen's own colours, not the KVM's pale ones");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "it shows someone's screen: for its owner only");
+    let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).filter(|n| n.to_string_lossy().starts_with("far.jpg.")).collect();
+    assert!(leftovers.is_empty(), "nothing half-written may be left beside it: {leftovers:?}");
+    {
+        let seen = fake.seen.lock().unwrap();
+        assert_eq!(seen.pictures_served, 1);
+        assert!(seen.all.is_empty() && seen.events.is_empty(), "a look presses nothing");
+        assert_eq!(seen.sessions_opened, 1, "it watches as a viewer does: one live channel, asking for the picture");
+        assert_eq!(seen.params_set, ["gl_webrtc=false", "gl_webrtc=true"], "switched for the look and back, and nothing else changed");
+    }
+    assert!(fake.own_pipeline.load(Ordering::SeqCst), "the KVM should be left showing its own video, as it was");
+
+    // Showing its standard video already (a window open on it, say): nothing to switch, nothing switched.
+    fake.own_pipeline.store(false, Ordering::SeqCst);
+    fake.seen.lock().unwrap().params_set.clear();
+    let (code, said) = kvmdeck(&dir, &["look", &fake.host(), file.to_str().unwrap()], None);
+    assert_eq!(code, 0, "{said}");
+    assert!(!said.contains("switched"), "{said}");
+    assert!(fake.seen.lock().unwrap().params_set.is_empty(), "nothing should be switched when nothing needs it");
+    assert!(apart(&dots(&std::fs::read(&file).unwrap()), &screen) < 3.0);
+}
+
+#[test]
+fn look_says_plainly_when_there_is_no_picture_or_no_sign_in_and_writes_nothing() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let file = dir.join("far.jpg");
+    fake.signal.store(false, Ordering::SeqCst);
+    // Showing its own video (as a Comet starts out) and showing its standard video: both say nothing comes in.
+    for own_video in [true, false] {
+        fake.own_pipeline.store(own_video, Ordering::SeqCst);
+        let (code, said) = kvmdeck(&dir, &["look", &fake.host(), file.to_str().unwrap()], None);
+        assert_eq!(code, 1, "{said}");
+        assert!(said.contains("the far computer sends no picture: its screen is asleep, off, or unplugged"), "{said}");
+        assert!(said.contains(&format!("kvmdeck key {} ShiftLeft", fake.host())), "it should say how to wake the screen: {said}");
+        assert!(!file.exists(), "no picture, no file");
+        let seen = fake.seen.lock().unwrap();
+        assert!(seen.events.is_empty(), "it says how to wake the screen, and leaves that to you");
+        assert!(seen.params_set.is_empty(), "nothing should be switched just to find that no picture comes in");
+    }
+
+    fake.signal.store(true, Ordering::SeqCst);
+    fake.token_good.store(false, Ordering::SeqCst);
+    let (code, said) = kvmdeck(&dir, &["look", &fake.host(), file.to_str().unwrap()], None);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("sign-in has run out") && said.contains("kvmdeck login"), "{said}");
+    assert!(!file.exists());
 }
 
 #[test]

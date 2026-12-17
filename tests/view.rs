@@ -728,9 +728,8 @@ fn the_plainer_ways_of_getting_the_picture_say_it_too_and_wait_for_the_far_compu
     for (way, shown) in [("jpeg", ", live JPEG, "), ("stills", ", stills, ")] {
         let (fake, dir) = (Fake::start(Mode::Normal), settings());
         fake.signal.store(false, std::sync::atomic::Ordering::SeqCst);
-        // Only a KVM's standard video program says what comes in from the far computer. Asking for the run of
-        // JPEGs switches a Comet to it; asking for stills does not, so here it is on already.
-        fake.own_pipeline.store(way == "jpeg", std::sync::atomic::Ordering::SeqCst);
+        // Only a KVM's standard video program says what comes in from the far computer, and only it gives JPEGs
+        // and stills. Both ways switch a Comet to it from its own video, as it starts out.
         sign_in(&fake, &dir);
         let window = Window::start(&fake, &dir, &["--picture", way]);
         wait_for("the title to say the far computer sends no picture", 8, || window.title().contains(NO_PICTURE));
@@ -741,13 +740,16 @@ fn the_plainer_ways_of_getting_the_picture_say_it_too_and_wait_for_the_far_compu
         assert!(!window.title().contains("(no "), "the way asked for should not have been given up on ({way}): {}", window.title());
     }
 
-    // A Comet still running its own video gives stills and no word on what comes in from the far computer.
-    // Held to stills, the window can then only say that the KVM has no picture. It shows it once there is one.
+    // A Comet showing its own video has no stills at all: its video program is off (read in its server code;
+    // seen on a real one 2026-12-16). Held to stills, the window switches it before the first one, and can
+    // then say what comes in from the far computer, not only that the KVM has no picture.
     let (fake, dir) = (Fake::start(Mode::Normal), settings());
     fake.signal.store(false, std::sync::atomic::Ordering::SeqCst);
     sign_in(&fake, &dir);
     let window = Window::start(&fake, &dir, &["--picture", "stills"]);
-    wait_for("the title to say the KVM has no picture", 8, || window.title().contains("no picture: the KVM has no picture right now"));
+    wait_for("the title to say the far computer sends no picture", 8, || window.title().contains(NO_PICTURE));
+    assert!(!window.title().contains("the KVM has no picture right now"), "{}", window.title());
+    assert_eq!(fake.seen.lock().unwrap().params_set.first().map(String::as_str), Some("gl_webrtc=false"), "the switch should come first");
     fake.signal.store(true, std::sync::atomic::Ordering::SeqCst);
     wait_for("stills, once there is a picture", 15, || window.title().contains(", stills, "));
     assert_picture(&window);

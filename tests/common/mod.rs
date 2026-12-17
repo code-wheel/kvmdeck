@@ -100,8 +100,9 @@ pub struct Fake {
     /// not repeat it), until the video is started afresh with `/api/streamer/reset`.
     pub headerless: Arc<AtomicBool>,
     /// The KVM is running its own video pipeline for its web page, as a Comet does by default. The standard
-    /// video program is then off: the H.264 route is silent and the run of JPEGs is not there, until a
-    /// client asks for the standard one with `set_params?gl_webrtc=false`. It starts out ON.
+    /// video program is then off: the H.264 route is silent, the run of JPEGs is not there and there are no
+    /// stills, until a client asks for the standard one with `set_params?gl_webrtc=false`
+    /// (`gl_webrtc=true` turns it back on, as the Comet's web page does). It starts out ON.
     pub own_pipeline: Arc<AtomicBool>,
     /// Whether this KVM has a live picture to give (`/streamer/stream`). When not, clients must ask for stills.
     pub live: Arc<AtomicBool>,
@@ -178,6 +179,7 @@ impl Fake {
         let desktop2 = desktop.clone();
         let (sign_in_lasts, runs_out_at) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
         let (lasts2, runs_out2) = (sign_in_lasts.clone(), runs_out_at.clone());
+        let (viewers2, viewer_left2) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
         let (seen2, good2, stop2, live2, cuts2, letting2) = (seen.clone(), token_good.clone(), stop.clone(), live.clone(), cuts.clone(), letting_in.clone());
         let thread = std::thread::spawn(move || {
             while !stop2.load(Ordering::SeqCst) {
@@ -201,6 +203,8 @@ impl Fake {
                             desktop: desktop2.clone(),
                             sign_in_lasts: lasts2.clone(),
                             runs_out_at: runs_out2.clone(),
+                            viewers: viewers2.clone(),
+                            viewer_left: viewer_left2.clone(),
                         };
                         std::thread::spawn(move || serve(stream, tls, seen, good, mode, lines));
                     }
@@ -295,6 +299,18 @@ pub struct Lines {
     desktop: Arc<Desktop>,
     sign_in_lasts: Arc<Mutex<Option<Duration>>>,
     runs_out_at: Arc<Mutex<Option<Instant>>>,
+    /// Live channels open that ask for the picture (`/api/ws`, `stream` not 0), and when the last one closed.
+    viewers: Arc<AtomicUsize>,
+    viewer_left: Arc<Mutex<Option<Instant>>>,
+}
+
+/// Whether the KVM's standard video program (uStreamer) is running, as a Comet's server decides it (read in
+/// its code, 2026-12-16): only while some live channel asks for the picture, or for 10 seconds after the
+/// last one closed, and never while the KVM shows its own video. Stills come from it, and the KVM's video
+/// state is empty (`streamer` null) while it is off.
+fn video_program_running(lines: &Lines) -> bool {
+    let recently = lines.viewer_left.lock().unwrap().is_some_and(|left| left.elapsed() < Duration::from_secs(10));
+    !lines.own_pipeline.load(Ordering::SeqCst) && (lines.viewers.load(Ordering::SeqCst) > 0 || recently)
 }
 
 /// Marks H.264 video from the stand-in's encoder the way a real Comet's video is marked, without changing
@@ -462,7 +478,9 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         if !signed_in {
             return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
         }
-        if !lines.signal.load(Ordering::SeqCst) {
+        // Like the real server: a still is the video program's, and with it off, or with no picture coming
+        // in, there is none.
+        if !video_program_running(&lines) || !lines.signal.load(Ordering::SeqCst) {
             return answer(&mut s, "503 Service Unavailable", r#"{"ok": false, "result": {"error": "UnavailableError"}}"#);
         }
         let jpeg = screen_jpeg(lines.desktop.terminal_open.load(Ordering::SeqCst));
@@ -483,7 +501,7 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
             return answer(&mut s, "401 Unauthorized", r#"{"ok": false, "result": {"error": "UnauthorizedError"}}"#);
         }
         // What the real server says about its video: settings, and the video program (null while it is not running).
-        let running = !lines.own_pipeline.load(Ordering::SeqCst);
+        let running = video_program_running(&lines);
         // The source as a real Comet gave it with the far screen asleep, and with it awake.
         let source = if lines.signal.load(Ordering::SeqCst) {
             serde_json::json!({ "online": true, "resolution": { "width": PICTURE_SIZE.0, "height": PICTURE_SIZE.1 } })
@@ -492,7 +510,21 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         };
         let state = serde_json::json!({ "ok": true, "result": {
             "params": { "video_format": if lines.encoding_h264.load(Ordering::SeqCst) { 0 } else { 1 }, "desired_fps": 30, "h264_bitrate": 5000 },
-            "streamer": if running { serde_json::json!({ "source": source, "h264": { "online": true } }) } else { serde_json::Value::Null },
+            "streamer": if running {
+                serde_json::json!({ "source": source, "h264": { "online": true } })
+            } else if lines.own_pipeline.load(Ordering::SeqCst) {
+                // As a real Comet showing its own video answered (2026-12-16): its WebRTC client stands in for the
+                // video program, says what comes in, and that nothing is captured. (With no picture coming in it
+                // was not seen; taken to say "no_signal", as its video program does.)
+                let coming_in = if lines.signal.load(Ordering::SeqCst) { format!("{}x{}@60", PICTURE_SIZE.0, PICTURE_SIZE.1) } else { "no_signal".into() };
+                serde_json::json!({
+                    "source": { "online": false, "real_resolution": coming_in, "resolution": { "width": 0, "height": 0 }, "captured_fps": 0 },
+                    "hdmi": { "out_signal": false, "signal": false },
+                    "encoder": { "type": "H264", "quality": 0 },
+                })
+            } else {
+                serde_json::Value::Null
+            },
         }});
         answer(&mut s, "200 OK", &state.to_string());
     } else if first.starts_with("POST /api/streamer/set_params") {
@@ -503,6 +535,9 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         // Like the real server: the mode switch first; other settings do nothing while its own pipeline is on.
         if asked.split('&').any(|pair| pair == "gl_webrtc=false" || pair == "gl_webrtc=0") {
             lines.own_pipeline.store(false, Ordering::SeqCst);
+        }
+        if asked.split('&').any(|pair| pair == "gl_webrtc=true" || pair == "gl_webrtc=1") {
+            lines.own_pipeline.store(true, Ordering::SeqCst);
         }
         if asked.split('&').any(|pair| pair == "video_format=0") && !lines.own_pipeline.load(Ordering::SeqCst) {
             lines.encoding_h264.store(true, Ordering::SeqCst);
@@ -632,6 +667,11 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         s.sock.set_read_timeout(Some(Duration::from_millis(50))).ok();
         let cuts_at_start = lines.cuts.load(Ordering::SeqCst);
         seen.lock().unwrap().sessions_opened += 1;
+        // Like the real server: a channel asks for the picture unless it says `stream=0`.
+        let viewer = !(first.contains("stream=0") || first.contains("stream=false"));
+        if viewer {
+            lines.viewers.fetch_add(1, Ordering::SeqCst);
+        }
         let mut ws = WebSocket::from_raw_socket(s, Role::Server, None);
         // Like the real server: every so often it asks "are you there", and a client that has not answered
         // by the next time is cut off.
@@ -687,6 +727,10 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                 Ok(Message::Close(_)) | Err(_) => break,
                 Ok(_) => {}
             }
+        }
+        if viewer {
+            *lines.viewer_left.lock().unwrap() = Some(Instant::now());
+            lines.viewers.fetch_sub(1, Ordering::SeqCst);
         }
         seen.lock().unwrap().session_closed_at = Some(Instant::now());
     } else {
@@ -761,10 +805,21 @@ pub fn picture() -> Vec<u8> {
     screen_jpeg(false)
 }
 
-/// The far screen as a JPEG, with a terminal open on it or not.
+/// The far screen as a JPEG, with a terminal open on it or not, made as a Comet makes its stills: in
+/// limited range (black at 16, white at 235; BT.601), which a JPEG reader takes as full range.
 pub fn screen_jpeg(terminal: bool) -> Vec<u8> {
-    let rgb = screen_rgb(terminal);
+    let ycbcr: Vec<u8> = screen_rgb(terminal)
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|dot| {
+            let (r, g, b) = (dot[0] as f32, dot[1] as f32, dot[2] as f32);
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            let (cb, cr) = ((b - y) / 1.772, (r - y) / 1.402);
+            [16.0 + y * 219.0 / 255.0, 128.0 + cb * 224.0 / 255.0, 128.0 + cr * 224.0 / 255.0].map(|v| v.round() as u8)
+        })
+        .collect();
     let mut jpeg = Vec::new();
-    jpeg_encoder::Encoder::new(&mut jpeg, 95).encode(&rgb, PICTURE_SIZE.0, PICTURE_SIZE.1, jpeg_encoder::ColorType::Rgb).unwrap();
+    jpeg_encoder::Encoder::new(&mut jpeg, 95).encode(&ycbcr, PICTURE_SIZE.0, PICTURE_SIZE.1, jpeg_encoder::ColorType::Ycbcr).unwrap();
     jpeg
 }

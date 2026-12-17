@@ -4,6 +4,8 @@ mod conn;
 mod desktop;
 mod input;
 mod keys;
+mod look;
+mod picture;
 mod probe;
 mod report;
 mod share;
@@ -38,6 +40,11 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
   kvmdeck report HOST           look at how the KVM's picture really behaves, and say it in a few lines
       --type-it                 also type the report on the far computer (into whatever has the keyboard
                                 there), for when nothing can be copied across
+  kvmdeck look HOST FILE        write one picture of the far screen to FILE (a JPEG, readable by you only), in
+                                its own colours. Presses nothing. It watches the way a viewer does, so a Comet lets
+                                go of any key held down, as when anything connects; and one showing its own video
+                                for its web page is switched to its standard video for the look and back (a page
+                                open on it loses its picture for those few seconds).
   kvmdeck type HOST TEXT        type TEXT on the far computer, key by key (TEXT of - reads it from standard input)
   kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2 ...); join names with +
                                 to press them together (ControlLeft+AltLeft+Delete, AltLeft+Tab, MetaLeft)
@@ -158,6 +165,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             println!("signed in to {host}, and the KVM heard that the sign-in is in use (server {version})");
             Ok(())
         }
+        ["look", host, file] => look::run(host, file),
         ["type", host, "-"] => {
             let mut text = String::new();
             std::io::stdin().read_to_string(&mut text).map_err(|e| format!("cannot read the text: {e}"))?;

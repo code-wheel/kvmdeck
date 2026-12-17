@@ -171,11 +171,23 @@ data on that: it counts keys never let go.
    Two things about GL.iNet KVMs, both read in their open server code and both done by their own web page
    before it uses these routes, and so by us (`set_params?gl_webrtc=false&video_format=0`). By default the
    KVM runs its own video pipeline for its web page, and while that is on the standard video program is
-   not running at all: no H.264 route, no run of JPEGs, only stills. And it can be left encoding H.265,
+   not running at all: no H.264 route, no run of JPEGs, and no stills either (seen 2026-12-16; held to
+   `--picture stills`, the window now switches too). Its WebRTC client then answers for the video program:
+   `online` false with the resolution coming in, which is not "no picture" (see below). And it can be left encoding H.265,
    which keeps the H.264 route silent. Switching affects a web page open on the same KVM, so close that
    page while kvmdeck is in use. A way that connects and shows nothing for 10 seconds is given up on,
    with what was seen. `--picture jpeg` or
    `--picture stills` holds the window to a plainer way by hand.
+   **One look, for a script or an agent:** `kvmdeck look HOST FILE` writes one still of the far screen, in
+   its own colours, to a file only its owner can read. A still is the latest picture of the KVM's video
+   program, which runs only while some viewer asks for the picture (read in a Comet's server code: with
+   nobody watching, every still is "no picture"). So a look watches as a viewer does: it opens the live
+   channel asking for the picture and holds it until it has its still. On a Comet that lets go of any
+   key held down, as anything connecting does. A Comet showing its own video for its web page is switched
+   to its standard video for the look, and back after; it is never switched just to find out that no
+   picture comes in. *On a real Comet (2026-12-16, 2560x1440):* 0.8 seconds with its standard video
+   already on, 4.4 with its own video on (the first still 2.1 seconds after the switch), and back on its
+   own video after; the far screen's text reads clearly.
    **When the far computer sends the KVM no picture** (its screen asleep, off, or unplugged), every one of
    these ways is up and has nothing to give. That happened on a real Comet: the report showed
    `source: {"online":false,"real_resolution":"no_signal"}`, no frames, 502 for the run of JPEGs and no
@@ -211,9 +223,10 @@ data on that: it counts keys never let go.
   real device. A wheel click made by a test tool arrives as two steps; a real wheel should arrive as one.
 - Keys the desktop keeps for itself (Alt+Tab, Super) cannot be typed into the window. From a terminal:
   `kvmdeck key HOST AltLeft+Tab`.
-- "The far computer sends no picture" is only said when the KVM's standard video program says it. Held to
-  `--picture stills` from the start, a GL.iNet KVM stays on its own video and says nothing about what comes
-  in: the window then says "the KVM has no picture right now", as before.
+- "The far computer sends no picture" is only said when the KVM says it. A Comet showing its own video was
+  seen to say what comes in (`real_resolution`) but not with no picture coming in: taken to say
+  "no_signal" then, as its video program does. If it says something else, a look waits 6 seconds and says
+  "the KVM has no picture right now".
 - Whether a real Comet's run of JPEGs ends or just goes quiet when the far screen goes off part-way is not
   known. If it goes quiet, the window takes up to 10 seconds to say so on that way.
 - **The run of JPEGs does not work on a real Comet as we ask for it.** With its video set to H.264, the
@@ -238,9 +251,11 @@ data on that: it counts keys never let go.
   lightest parts clipped, whether or not it said so: reading the header and doing this step ourselves
   would fix that. Whether a Comet's colours follow BT.601 or BT.709 is not measured (the header does not
   say, and a still cannot tell, since it is made from the same numbers).
-- **A Comet's stills are slightly washed out.** They carry the same limited-range numbers as its video,
-  in a JPEG, which is read as full range. So `--picture stills`, and the fallback to stills, show black
-  as dark grey there (16 of 255) and white as light grey (about 235). Not corrected: whether every Comet
-  does this, or only this one's setup, is not known.
+- **Stills and the run of JPEGs are read as limited range too**, by the same fixed formula as the video:
+  a Comet's carry the same limited-range numbers as its video, in a JPEG that says nothing of its range
+  (measured 2026-12-13 and again 2026-12-16: the bright end stopped at about 235). Read as full range
+  they looked washed out (black as dark grey, white as light grey). So the window's stills and `look`
+  stretch them to full range. A KVM that sent full-range JPEGs would lose its darkest and lightest shades
+  there, as with the video.
 - A key frame at 2560x1440 takes about 32 ms to decode here, twice what 60 pictures a second allows. A
   Comet sends about one a second, so one picture a second arrives a frame late. Not noticed by eye.
