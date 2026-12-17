@@ -19,6 +19,10 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
   kvmdeck login HOST [USER]     sign in (asks for the password; keeps a session token, never the password)
   kvmdeck cert HOST             show the certificate the KVM presents, and whether it is the remembered one
   kvmdeck check HOST            is the sign-in still good
+  kvmdeck keep HOST             keep the sign-in from running out: say it is in use, and wait for the KVM's
+                                answer. A Comet ends a sign-in 12 hours after it was made unless it hears this
+                                in the last 6, so run it every hour or so (from a timer) to keep one for days.
+                                Sends no key, but a Comet lets go of any key held down when anything connects.
   kvmdeck share-login HOST YOU@OTHER   let another computer of yours use this sign-in (copied there over ssh;
                                 no password needed)
   kvmdeck view HOST             open a window on the far computer: its picture, your keyboard and mouse
@@ -144,6 +148,15 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             } else {
                 Err(format!("run: kvmdeck login {host}"))
             }
+        }
+        ["keep", host] => {
+            let kvm = conn::Kvm::open(host)?;
+            if !kvm.knows_certificate() {
+                return Err(kvm.not_known());
+            }
+            let version = kvm.keep_signed_in()?;
+            println!("signed in to {host}, and the KVM heard that the sign-in is in use (server {version})");
+            Ok(())
         }
         ["type", host, "-"] => {
             let mut text = String::new();

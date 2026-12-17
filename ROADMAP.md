@@ -57,6 +57,12 @@ data on that: it counts keys never let go.
   certificate's key, that sign-in is used, on connections that accept that certificate only. Nothing new is
   kept. Signing in under the second name renews the one sign-in. With no sign-in kept at all, nothing is
   sent.
+- **A sign-in is kept from running out.** A Comet ends a sign-in 12 hours after it was made (its
+  `auth.expire`), whatever time the sign-in asks for, and keeps sign-ins only in memory, so a restart ends them
+  all. Seen live: one made at 20:19 was gone by 08:46. Its code starts the 12 hours again only when the live
+  channel's "still here" (the server's own ping, one byte) arrives with less than 6 left; the sign-in check
+  does not. So every live channel says it as it opens, an open window every 10 minutes, and `kvmdeck keep`
+  does nothing else, for a timer to run. Tested against the stand-in, which ends its sign-ins the same way.
 - **Keys are sent as the server's JSON events,** the form PiKVM documents.
 - **A character we cannot type stops the whole text.** Nothing is dropped silently.
 - **No key is left down.** Stopped part-way (Ctrl+C, or asked to end), kvmdeck lets go of what it holds.

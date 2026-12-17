@@ -79,6 +79,7 @@ kvmdeck release HOST        # lets go of every key (for a key stuck down)
 kvmdeck report HOST         # looks at how the KVM's picture really behaves, and says it in a few lines
 kvmdeck report HOST --type-it   # the same, and types the report on the far computer
 kvmdeck check HOST          # is the sign-in still good
+kvmdeck keep HOST           # keep the sign-in from running out (run it every hour or so; see below)
 kvmdeck share-login HOST you@other-computer   # let another computer of yours use this sign-in (over ssh)
 kvmdeck cert HOST           # which certificate the KVM presents
 kvmdeck --help
@@ -92,6 +93,11 @@ uses the sign-in it has.
   there. If your KVM asks for a 6-digit code, type it right after the password, with no space.
   `--show-password` shows what you type.
 - **Your password is never kept.** Sign-in keeps a session token in `~/.config/kvmdeck/`, readable by you only.
+- **A Comet's sign-in runs out** 12 hours after it was made, unless it hears in the last 6 that the sign-in is
+  in use. Every kvmdeck command that reaches the KVM says so, and an open window says it every 10 minutes. To
+  keep a sign-in for days without using it, run `kvmdeck keep HOST` every hour or so from a timer. It presses
+  no key, but a Comet lets go of any key held down whenever anything connects, so it can cut short a key held
+  at that moment. A restart of the KVM ends every sign-in: then `kvmdeck login HOST` again.
 - **The KVM's certificate is remembered at the first sign-in.** If another one shows up later, kvmdeck stops
   before it sends a password or a key.
 - **No key is left down.** Stop it part-way with Ctrl+C and it lets go of what it holds first. The window
