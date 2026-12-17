@@ -127,6 +127,13 @@ data on that: it counts keys never let go.
 - `e2e/live.sh HOST`: the live suite with no hands. kvmdeck types through the real KVM and the judge counts.
   Parts: let go of every key; a plain line and every symbol at the usual speed; stopped part-way; then how
   fast it can go. **Not run yet on a real device.**
+- `e2e/one-command.sh HOST 'COMMAND'`: one command typed into a terminal on the far computer, looking at
+  the far screen before each step and asking. Tested against the stand-in, whose far desktop opens a
+  terminal on Ctrl+Alt+T and closes it on `exit` (`tests/one_command.rs`, run by `e2e/view-test.sh`). Four
+  tests: each key goes out only after the look before it says yes, and the desktop is left as found; a no
+  at the first look sends no key; a far screen that keeps changing is left alone without asking; when no
+  terminal comes up, nothing is typed. **Not run yet on a real device** (the same steps were done once by
+  hand).
 
 ## Stages
 

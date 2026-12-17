@@ -51,6 +51,32 @@ pub struct Seen {
     pub tokens_offered: usize,
 }
 
+/// The far computer's desktop, for tests that drive it through the KVM: it answers keys as a Linux desktop
+/// does, and the picture shows what is open.
+#[derive(Default)]
+pub struct Desktop {
+    /// Ctrl+Alt+T opens a terminal there, and `exit` then Enter closes it. When off, keys change nothing there.
+    pub opens_terminal: AtomicBool,
+    /// A terminal is open: the picture shows it, a black box in the middle of the screen.
+    pub terminal_open: AtomicBool,
+}
+
+impl Desktop {
+    /// What the desktop does with the key just pressed: the last of `events`.
+    fn answer(&self, events: &[(Instant, String, bool)]) {
+        let Some(((_, key, true), before)) = events.split_last() else { return };
+        let down = |name: &str| before.iter().rev().find(|(_, k, _)| k == name).is_some_and(|(_, _, down)| *down);
+        if key == "KeyT" && down("ControlLeft") && down("AltLeft") {
+            self.terminal_open.store(true, Ordering::SeqCst);
+        }
+        // The line typed since the Enter before, as the keys pressed for it, last first.
+        let line: Vec<&str> = before.iter().rev().take_while(|(_, k, _)| k != "Enter").filter(|(_, _, down)| *down).map(|(_, k, _)| k.as_str()).collect();
+        if key == "Enter" && line == ["KeyT", "KeyI", "KeyX", "KeyE"] {
+            self.terminal_open.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 pub struct Fake {
     pub port: u16,
     pub fingerprint: String,
@@ -94,6 +120,8 @@ pub struct Fake {
     pub cuts: Arc<AtomicUsize>,
     /// Whether new live channels are let in. When not, the KVM is "there but not ready", as after a restart.
     pub letting_in: Arc<AtomicBool>,
+    /// The far computer's desktop. It stays as it is whatever is typed, unless a test asks otherwise.
+    pub desktop: Arc<Desktop>,
     pub stop: Arc<AtomicBool>,
     pub thread: Option<JoinHandle<()>>,
 }
@@ -146,6 +174,8 @@ impl Fake {
         let (signal2, wakes2) = (signal.clone(), wakes_on_input.clone());
         let comet_video = Arc::new(AtomicBool::new(false));
         let comet_video2 = comet_video.clone();
+        let desktop = Arc::new(Desktop::default());
+        let desktop2 = desktop.clone();
         let (sign_in_lasts, runs_out_at) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
         let (lasts2, runs_out2) = (sign_in_lasts.clone(), runs_out_at.clone());
         let (seen2, good2, stop2, live2, cuts2, letting2) = (seen.clone(), token_good.clone(), stop.clone(), live.clone(), cuts.clone(), letting_in.clone());
@@ -168,6 +198,7 @@ impl Fake {
                             live: live2.clone(),
                             cuts: cuts2.clone(),
                             letting_in: letting2.clone(),
+                            desktop: desktop2.clone(),
                             sign_in_lasts: lasts2.clone(),
                             runs_out_at: runs_out2.clone(),
                         };
@@ -196,6 +227,7 @@ impl Fake {
             live,
             cuts,
             letting_in,
+            desktop,
             stop,
             thread: Some(thread),
         }
@@ -260,6 +292,7 @@ pub struct Lines {
     live: Arc<AtomicBool>,
     cuts: Arc<AtomicUsize>,
     letting_in: Arc<AtomicBool>,
+    desktop: Arc<Desktop>,
     sign_in_lasts: Arc<Mutex<Option<Duration>>>,
     runs_out_at: Arc<Mutex<Option<Instant>>>,
 }
@@ -432,7 +465,7 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         if !lines.signal.load(Ordering::SeqCst) {
             return answer(&mut s, "503 Service Unavailable", r#"{"ok": false, "result": {"error": "UnavailableError"}}"#);
         }
-        let jpeg = picture();
+        let jpeg = screen_jpeg(lines.desktop.terminal_open.load(Ordering::SeqCst));
         seen.lock().unwrap().pictures_served += 1;
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", jpeg.len()).ok();
         s.write_all(&jpeg).ok();
@@ -492,10 +525,13 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         // Like the real server: first what it can send, then, once asked to start, one frame a message:
         // a 1, then whether it is a key frame, then the H.264 bytes.
         ws.send(Message::Text(r#"{"event_type": "media", "event": {"video": {"h264": {"profile_level_id": "42E01F"}}}}"#.into())).ok();
-        let far_screen = openh264::formats::YUVBuffer::from_rgb_source(openh264::formats::RgbSliceU8::new(
-            &picture_rgb(),
-            (PICTURE_SIZE.0 as usize, PICTURE_SIZE.1 as usize),
-        ));
+        let far_screen = |terminal: bool| {
+            openh264::formats::YUVBuffer::from_rgb_source(openh264::formats::RgbSliceU8::new(
+                &screen_rgb(terminal),
+                (PICTURE_SIZE.0 as usize, PICTURE_SIZE.1 as usize),
+            ))
+        };
+        let (mut showing, mut screen) = (false, far_screen(false));
         let mut encoder: Option<openh264::encoder::Encoder> = None;
         let mut as_a_comet = AsAComet::new();
         let (mut key_wanted, mut last_frame) = (true, Instant::now() - Duration::from_secs(1));
@@ -532,7 +568,11 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                 if key_wanted {
                     encoder.force_intra_frame();
                 }
-                let mut frame = encoder.encode(&far_screen).unwrap().to_vec();
+                let terminal = lines.desktop.terminal_open.load(Ordering::SeqCst);
+                if terminal != showing {
+                    (showing, screen) = (terminal, far_screen(terminal));
+                }
+                let mut frame = encoder.encode(&screen).unwrap().to_vec();
                 last_frame = Instant::now();
                 if frame.is_empty() {
                     continue; // the encoder had nothing new to say about an unchanged screen
@@ -565,8 +605,9 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         }
         // The shape uStreamer sends: one picture after another, each with its own few header lines.
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary=boundarydonotcross\r\nConnection: close\r\n\r\n").ok();
-        let (jpeg, cuts_at_start) = (picture(), lines.cuts.load(Ordering::SeqCst));
+        let cuts_at_start = lines.cuts.load(Ordering::SeqCst);
         while token_good.load(Ordering::SeqCst) && lines.cuts.load(Ordering::SeqCst) == cuts_at_start && lines.signal.load(Ordering::SeqCst) {
+            let jpeg = screen_jpeg(lines.desktop.terminal_open.load(Ordering::SeqCst));
             let sent = write!(s, "--boundarydonotcross\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Timestamp: 0.0\r\n\r\n", jpeg.len())
                 .and_then(|_| s.write_all(&jpeg))
                 .and_then(|_| s.write_all(b"\r\n"))
@@ -610,11 +651,11 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                     if kind != "key" {
                         continue;
                     }
-                    seen.lock().unwrap().events.push((
-                        Instant::now(),
-                        event["event"]["key"].as_str().unwrap().to_string(),
-                        event["event"]["state"].as_bool().unwrap(),
-                    ));
+                    let mut seen = seen.lock().unwrap();
+                    seen.events.push((Instant::now(), event["event"]["key"].as_str().unwrap().to_string(), event["event"]["state"].as_bool().unwrap()));
+                    if lines.desktop.opens_terminal.load(Ordering::SeqCst) {
+                        lines.desktop.answer(&seen.events);
+                    }
                 }
                 Ok(Message::Pong(_)) => answered = true,
                 // "Still here": the server's own ping. Like a Comet's, it starts the sign-in's full time
@@ -695,11 +736,21 @@ pub const PICTURE_BLOCKS: [[u8; 3]; 4] = [[220, 30, 30], [30, 200, 30], [30, 30,
 
 /// The far screen as plain dots: three bytes each, red green blue.
 pub fn picture_rgb() -> Vec<u8> {
+    screen_rgb(false)
+}
+
+/// The far screen, with a terminal open on it or not: a black box in the middle, a quarter of the screen
+/// across and a quarter down. The middle of each block stays clear of it.
+pub fn screen_rgb(terminal: bool) -> Vec<u8> {
     let (w, h) = (PICTURE_SIZE.0 as usize, PICTURE_SIZE.1 as usize);
     let mut rgb = Vec::with_capacity(w * h * 3);
     for y in 0..h {
         for x in 0..w {
-            rgb.extend_from_slice(&PICTURE_BLOCKS[(y >= h / 2) as usize * 2 + (x >= w / 2) as usize]);
+            if terminal && (3 * w / 8..5 * w / 8).contains(&x) && (3 * h / 8..5 * h / 8).contains(&y) {
+                rgb.extend_from_slice(&[0, 0, 0]);
+            } else {
+                rgb.extend_from_slice(&PICTURE_BLOCKS[(y >= h / 2) as usize * 2 + (x >= w / 2) as usize]);
+            }
         }
     }
     rgb
@@ -707,7 +758,12 @@ pub fn picture_rgb() -> Vec<u8> {
 
 /// The far screen as a JPEG.
 pub fn picture() -> Vec<u8> {
-    let rgb = picture_rgb();
+    screen_jpeg(false)
+}
+
+/// The far screen as a JPEG, with a terminal open on it or not.
+pub fn screen_jpeg(terminal: bool) -> Vec<u8> {
+    let rgb = screen_rgb(terminal);
     let mut jpeg = Vec::new();
     jpeg_encoder::Encoder::new(&mut jpeg, 95).encode(&rgb, PICTURE_SIZE.0, PICTURE_SIZE.1, jpeg_encoder::ColorType::Rgb).unwrap();
     jpeg
