@@ -392,6 +392,26 @@ fn a_sign_in_that_ran_out_ends_the_window_with_a_plain_message() {
     assert!(said.contains("the sign-in has run out") && said.contains("kvmdeck login"), "{said}");
 }
 
+// A Comet ends a sign-in 12 hours after it was made unless it hears "still here" with less than 6 left; an
+// open window says it every 10 minutes. Here the sign-in lasts 5 seconds and the window says it every 300 ms.
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn an_open_window_keeps_its_sign_in_from_running_out() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    let lasts = Duration::from_secs(5);
+    *fake.sign_in_lasts.lock().unwrap() = Some(lasts);
+    sign_in(&fake, &dir);
+    let signed_at = Instant::now();
+    std::env::set_var("KVMDECK_STILL_HERE_MS", "300");
+    let window = Window::open(&fake, &dir);
+    std::env::remove_var("KVMDECK_STILL_HERE_MS");
+    std::thread::sleep((signed_at + lasts + Duration::from_secs(1)).saturating_duration_since(Instant::now()));
+    let (code, said) = kvmdeck(&dir, &["check", &fake.host()], None);
+    assert_eq!(code, 0, "the sign-in ran out while the window was open: {said}");
+    assert!(keys(&fake).is_empty(), "saying the sign-in is in use must press no key");
+    drop(window);
+}
+
 #[test]
 #[ignore = "opens a window: run it with e2e/view-test.sh"]
 fn a_kvm_with_no_live_picture_is_asked_for_stills_instead() {

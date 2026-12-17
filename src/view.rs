@@ -62,7 +62,14 @@ enum Ended {
 /// Sends what the window hands over, and listens so the server's own messages (and its "are you there"
 /// checks) are answered. Returns when the window closes or the connection breaks.
 fn carry(socket: &mut Channel, todo: &Receiver<String>) -> Ended {
+    let (every, mut said) = (still_here_every(), Instant::now());
     loop {
+        if said.elapsed() >= every {
+            said = Instant::now();
+            if let Err(e) = socket.send(conn::still_here()) {
+                return Ended::Broke(format!("the connection to the KVM broke: {e}"));
+            }
+        }
         loop {
             match todo.try_recv() {
                 Ok(text) => {
@@ -81,6 +88,14 @@ fn carry(socket: &mut Channel, todo: &Receiver<String>) -> Ended {
             Err(e) => return Ended::Broke(format!("the connection to the KVM broke: {e}")),
         }
     }
+}
+
+/// How often an open window tells the KVM its sign-in is in use (see `conn::still_here`): far more often
+/// than a Comet needs (once in the last 6 of its 12 hours), and still next to nothing.
+/// (Tests set it shorter, to see it happen.)
+fn still_here_every() -> Duration {
+    let ms = std::env::var("KVMDECK_STILL_HERE_MS").ok().and_then(|ms| ms.parse().ok()).unwrap_or(10 * 60 * 1000);
+    Duration::from_millis(ms)
 }
 
 /// Throw away what the window handed over while there was no connection: it must not arrive late.

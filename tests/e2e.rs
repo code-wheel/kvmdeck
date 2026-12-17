@@ -92,7 +92,7 @@ fn a_wrong_password_keeps_nothing() {
 #[test]
 fn nothing_is_sent_to_a_kvm_never_signed_in_to() {
     let (fake, dir) = (Fake::start(Mode::Normal), settings());
-    for args in [vec!["type", "HOST", "a"], vec!["key", "HOST", "Enter"], vec!["release", "HOST"]] {
+    for args in [vec!["type", "HOST", "a"], vec!["key", "HOST", "Enter"], vec!["release", "HOST"], vec!["keep", "HOST"]] {
         let args: Vec<String> = args.iter().map(|a| a.replace("HOST", &fake.host())).collect();
         let (code, said) = kvmdeck(&dir, &args.iter().map(String::as_str).collect::<Vec<_>>(), None);
         assert_eq!(code, 1, "{said}");
@@ -113,6 +113,64 @@ fn a_token_that_went_bad_sends_nothing_and_says_to_sign_in_again() {
     let (code, said) = kvmdeck(&dir, &["check", &fake.host()], None);
     assert_eq!(code, 1);
     assert!(said.contains("not signed in"), "{said}");
+}
+
+/// Sign in to a stand-in whose sign-ins last `lasts`, the way a Comet's do. Returns when the sign-in was done.
+fn sign_in_lasting(fake: &Fake, dir: &std::path::Path, lasts: Duration) -> Instant {
+    *fake.sign_in_lasts.lock().unwrap() = Some(lasts);
+    sign_in(fake, dir);
+    Instant::now()
+}
+
+fn sleep_until(when: Instant) {
+    std::thread::sleep(when.saturating_duration_since(Instant::now()));
+}
+
+fn signed_in(fake: &Fake, dir: &std::path::Path) -> bool {
+    let (code, said) = kvmdeck(dir, &["check", &fake.host()], None);
+    assert_eq!(code == 0, said.lines().next() == Some("signed in"), "{said}");
+    code == 0
+}
+
+// A Comet ends a sign-in 12 hours after it was made, and starts the 12 hours again only when it hears "still
+// here" with less than 6 left. Here the same with 4 seconds.
+#[test]
+fn keep_stops_a_sign_in_from_running_out_and_says_so_when_it_has() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    let lasts = Duration::from_secs(4);
+    let signed_at = sign_in_lasting(&fake, &dir, lasts);
+
+    sleep_until(signed_at + Duration::from_millis(2500));
+    let (code, said) = kvmdeck(&dir, &["keep", &fake.host()], None);
+    let kept_at = Instant::now();
+    assert_eq!(code, 0, "{said}");
+    assert!(said.contains("signed in to") && said.contains("in use"), "{said}");
+    assert!(fake.events().is_empty() && fake.seen.lock().unwrap().all.is_empty(), "keep must send no key and no other event");
+
+    // Past the time the sign-in was made to last, it is still good: keep renewed it.
+    sleep_until(signed_at + lasts + Duration::from_millis(500));
+    assert!(signed_in(&fake, &dir), "the sign-in ran out though keep was run in time");
+
+    // A check does not renew it: left alone, it runs out, and keep says how to get it back.
+    sleep_until(kept_at + lasts + Duration::from_millis(500));
+    assert!(!signed_in(&fake, &dir), "the sign-in should have run out");
+    let (code, said) = kvmdeck(&dir, &["keep", &fake.host()], None);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("sign-in has run out") && said.contains(&format!("kvmdeck login {}", fake.host())), "{said}");
+}
+
+#[test]
+fn every_use_of_the_kvm_tells_it_the_sign_in_is_in_use() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    let lasts = Duration::from_secs(4);
+    let signed_at = sign_in_lasting(&fake, &dir, lasts);
+    sleep_until(signed_at + Duration::from_millis(2500));
+    let (code, said) = kvmdeck(&dir, &["key", &fake.host(), "Enter"], None);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(fake.events(), pairs(&[("Enter", true), ("Enter", false)]));
+    assert_eq!(fake.seen.lock().unwrap().still_here, 1, "it should say once that the sign-in is in use");
+    sleep_until(signed_at + lasts + Duration::from_millis(500));
+    assert!(signed_in(&fake, &dir), "the sign-in ran out though the KVM was used in time");
 }
 
 #[test]
