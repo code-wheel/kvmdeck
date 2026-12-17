@@ -1,1 +1,2 @@
 Throwaway file for the GitHub gate proof (2026-12-16). Never merged; the branch is deleted after the test.
+A second line, pushed after the owner approved.
