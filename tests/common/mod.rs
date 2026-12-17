@@ -45,6 +45,8 @@ pub struct Seen {
     pub sessions_opened: usize,
     /// Live channels the server closed because the client stopped answering its "are you there".
     pub dropped_for_silence: usize,
+    /// Times a client said "still here" on the live channel (the server's own ping).
+    pub still_here: usize,
     /// Requests that came with a sign-in token, good or not.
     pub tokens_offered: usize,
 }
@@ -56,6 +58,11 @@ pub struct Fake {
     pub identity: Arc<Mutex<Arc<rustls::ServerConfig>>>,
     pub seen: Arc<Mutex<Seen>>,
     pub token_good: Arc<AtomicBool>,
+    /// How long a sign-in lasts, the way a Comet's does: this long after it is made, and again from the
+    /// moment it hears "still here" with less than half of it left. None (the default): for as long as asked.
+    pub sign_in_lasts: Arc<Mutex<Option<Duration>>>,
+    /// When the sign-in runs out, if it does.
+    runs_out_at: Arc<Mutex<Option<Instant>>>,
     /// Whether this KVM has H.264 video to give (`/api/media/ws`). When not, clients fall back to the JPEG run.
     pub video: Arc<AtomicBool>,
     /// The KVM's encoder is set to H.264. It starts out NOT (as a Comet left in H.265): the video route then
@@ -139,6 +146,8 @@ impl Fake {
         let (signal2, wakes2) = (signal.clone(), wakes_on_input.clone());
         let comet_video = Arc::new(AtomicBool::new(false));
         let comet_video2 = comet_video.clone();
+        let (sign_in_lasts, runs_out_at) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        let (lasts2, runs_out2) = (sign_in_lasts.clone(), runs_out_at.clone());
         let (seen2, good2, stop2, live2, cuts2, letting2) = (seen.clone(), token_good.clone(), stop.clone(), live.clone(), cuts.clone(), letting_in.clone());
         let thread = std::thread::spawn(move || {
             while !stop2.load(Ordering::SeqCst) {
@@ -159,6 +168,8 @@ impl Fake {
                             live: live2.clone(),
                             cuts: cuts2.clone(),
                             letting_in: letting2.clone(),
+                            sign_in_lasts: lasts2.clone(),
+                            runs_out_at: runs_out2.clone(),
                         };
                         std::thread::spawn(move || serve(stream, tls, seen, good, mode, lines));
                     }
@@ -172,6 +183,8 @@ impl Fake {
             identity,
             seen,
             token_good,
+            sign_in_lasts,
+            runs_out_at,
             video,
             encoding_h264,
             video_stuck,
@@ -247,6 +260,8 @@ pub struct Lines {
     live: Arc<AtomicBool>,
     cuts: Arc<AtomicUsize>,
     letting_in: Arc<AtomicBool>,
+    sign_in_lasts: Arc<Mutex<Option<Duration>>>,
+    runs_out_at: Arc<Mutex<Option<Instant>>>,
 }
 
 /// Marks H.264 video from the stand-in's encoder the way a real Comet's video is marked, without changing
@@ -376,7 +391,8 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
     let first = head.lines().next().unwrap_or("").to_string();
     let header =
         |name: &str| head.lines().find_map(|line| line.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
-    let signed_in = token_good.load(Ordering::SeqCst) && header("cookie").as_deref() == Some(&format!("auth_token={TOKEN}"));
+    let ran_out = lines.runs_out_at.lock().unwrap().is_some_and(|at| Instant::now() >= at);
+    let signed_in = token_good.load(Ordering::SeqCst) && !ran_out && header("cookie").as_deref() == Some(&format!("auth_token={TOKEN}"));
     if header("cookie").is_some_and(|cookie| cookie.contains("auth_token=")) {
         seen.lock().unwrap().tokens_offered += 1;
     }
@@ -394,7 +410,10 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                 answer(&mut s, "403 Forbidden", r#"{"ok": false, "result": {"error": "ForbiddenError"}}"#)
             }
             Mode::TwoStep => answer(&mut s, "200 OK", r#"{"ok": true, "result": {"two_step_required": true, "two_step_token": "x", "expires_in": 60}}"#),
-            Mode::Normal => answer(&mut s, "200 OK", &format!(r#"{{"ok": true, "result": {{"token": "{TOKEN}", "failed_since_last_success": 0}}}}"#)),
+            Mode::Normal => {
+                *lines.runs_out_at.lock().unwrap() = lines.sign_in_lasts.lock().unwrap().map(|lasts| Instant::now() + lasts);
+                answer(&mut s, "200 OK", &format!(r#"{{"ok": true, "result": {{"token": "{TOKEN}", "failed_since_last_success": 0}}}}"#))
+            }
         }
     } else if first.starts_with("GET /api/auth/check ") {
         if signed_in {
@@ -598,6 +617,18 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                     ));
                 }
                 Ok(Message::Pong(_)) => answered = true,
+                // "Still here": the server's own ping. Like a Comet's, it starts the sign-in's full time
+                // again, but only once less than half of it is left.
+                Ok(Message::Binary(ping)) if ping == [0] => {
+                    seen.lock().unwrap().still_here += 1;
+                    if let Some(lasts) = *lines.sign_in_lasts.lock().unwrap() {
+                        let mut runs_out_at = lines.runs_out_at.lock().unwrap();
+                        if runs_out_at.is_some_and(|at| at.saturating_duration_since(Instant::now()) < lasts / 2) {
+                            *runs_out_at = Some(Instant::now() + lasts);
+                        }
+                    }
+                    ws.send(Message::Binary(vec![255])).ok();
+                }
                 Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                     if lines.cuts.load(Ordering::SeqCst) != cuts_at_start {
                         break; // cut: the connection just goes, with no goodbye

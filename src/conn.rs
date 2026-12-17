@@ -463,6 +463,8 @@ impl Kvm {
                     let event: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
                     if event["event_type"] == "loop" {
                         let v = &event["event"]["version"];
+                        // Every use of the KVM says the sign-in is in use, so a sign-in in use does not run out.
+                        socket.send(still_here()).map_err(|e| format!("the live channel broke as it opened: {e}"))?;
                         return Ok((socket, format!("{}.{}", v["major"], v["minor"])));
                     }
                 }
@@ -470,6 +472,28 @@ impl Kvm {
                 _ => {}
             }
         }
+    }
+
+    /// Keep the sign-in from running out: open the live channel (which says the sign-in is in use) and wait
+    /// for the KVM's answer to that. Sends no key. Returns the server's version as it states it.
+    pub fn keep_signed_in(&self) -> Result<String, String> {
+        let (mut socket, version) = self.channel(false)?;
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match socket.read() {
+                Ok(Message::Binary(answer)) if answer.first() == Some(&HEARD) => break,
+                Ok(Message::Close(_)) => return Err("the KVM closed the live channel before it answered".into()),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => return Err(format!("the live channel broke before the KVM answered: {e}")),
+            }
+            if Instant::now() >= until {
+                return Err("the KVM did not answer within 10 seconds".into());
+            }
+        }
+        socket.close(None).ok();
+        socket.flush().ok();
+        Ok(version)
     }
 
     /// The KVM's H.264 video, over its own route for it (`/api/media/ws`). It first says what it can send;
@@ -554,6 +578,21 @@ impl Video {
         self.socket.send(Message::Binary(vec![1])).ok();
     }
 }
+
+/// "Still here" on the live channel: the server's own ping, one byte (0). It answers with one byte, [`HEARD`].
+///
+/// A Comet ends a sign-in a set time after it was made, whatever time the sign-in asked for (12 hours,
+/// its `auth.expire`, unless set otherwise), and keeps sign-ins only in memory, so a restart ends them all.
+/// When it hears this with less than half that time left, it starts the full time again. Read in its open
+/// server code (`refresh_token_expiry`, reached only from this ping); nothing else renews a sign-in, the
+/// sign-in check included. So every channel says it once as it opens, the window every few minutes, and
+/// `kvmdeck keep` ([`Kvm::keep_signed_in`]) on its own. A PiKVM answers it too, and its sign-ins last as long as asked.
+pub fn still_here() -> Message {
+    Message::Binary(vec![0])
+}
+
+/// The server's answer to [`still_here`].
+pub const HEARD: u8 = 255;
 
 /// The server wipes its waiting key events whenever a session closes, so we wait this long after the last
 /// one before closing ours. (Read in the server's code: its clear on session open and close.)
