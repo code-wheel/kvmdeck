@@ -4,14 +4,15 @@ mod conn;
 mod desktop;
 mod input;
 mod keys;
+mod look;
+mod picture;
 mod probe;
 mod report;
 mod share;
 mod update;
 mod view;
 
-use std::io::{Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -39,10 +40,11 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
   kvmdeck report HOST           look at how the KVM's picture really behaves, and say it in a few lines
       --type-it                 also type the report on the far computer (into whatever has the keyboard
                                 there), for when nothing can be copied across
-  kvmdeck look HOST FILE        write one picture of the far screen to FILE: the KVM's own JPEG, readable by you
-                                only. Presses nothing, and leaves the KVM's video as it is, so its own web page
-                                goes on showing it. A Comet's comes out a little pale (black as dark grey, white
-                                as light grey), the way it sends it.
+  kvmdeck look HOST FILE        write one picture of the far screen to FILE (a JPEG, readable by you only), in
+                                its own colours. Presses nothing. It watches the way a viewer does, so a Comet lets
+                                go of any key held down, as when anything connects; and one showing its own video
+                                for its web page is switched to its standard video for the look and back (a page
+                                open on it loses its picture for those few seconds).
   kvmdeck type HOST TEXT        type TEXT on the far computer, key by key (TEXT of - reads it from standard input)
   kvmdeck key HOST KEY...       tap keys by name, one after another (KeyA, Enter, F2 ...); join names with +
                                 to press them together (ControlLeft+AltLeft+Delete, AltLeft+Tab, MetaLeft)
@@ -163,7 +165,7 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
             println!("signed in to {host}, and the KVM heard that the sign-in is in use (server {version})");
             Ok(())
         }
-        ["look", host, file] => look(host, file),
+        ["look", host, file] => look::run(host, file),
         ["type", host, "-"] => {
             let mut text = String::new();
             std::io::stdin().read_to_string(&mut text).map_err(|e| format!("cannot read the text: {e}"))?;
@@ -228,42 +230,6 @@ fn login(host: &str, user: &str, password_stdin: bool, show_password: bool) -> R
         println!("first sign-in to {host}: remembered its certificate, fingerprint {}", kvm.seen_certificate().unwrap_or_default());
     }
     println!("signed in to {host} as {user}");
-    Ok(())
-}
-
-/// One picture of the far screen, written to `file` as the KVM gives it (a JPEG). It asks for a still only: no
-/// live channel (opening one lets go of keys held on the far computer) and no change to the KVM's video (that
-/// would take the picture from a web page open on the same KVM).
-fn look(host: &str, file: &str) -> Result<(), String> {
-    let kvm = conn::Kvm::open(host)?;
-    if !kvm.knows_certificate() {
-        return Err(kvm.not_known());
-    }
-    let jpeg = kvm.snapshot().map_err(|why| match kvm.far_computer_silent() {
-        Ok(true) => conn::NO_SIGNAL_WHY.to_string(),
-        // A Comet on its own video does not say why; a screen asleep is the usual reason.
-        _ if why == conn::NO_PICTURE => format!("{why}: the far computer's screen may be asleep or off"),
-        _ => why,
-    })?;
-    let mut decoder = zune_jpeg::JpegDecoder::new(&jpeg);
-    decoder.decode_headers().map_err(|e| format!("what the KVM gave is not a picture kvmdeck can read: {e}"))?;
-    let (width, height) = decoder.dimensions().ok_or("the KVM's picture has no size")?;
-    // Whole or not at all: written beside the file, for its owner only (it shows their screen), then put in its place.
-    let part = format!("{file}.kvmdeck-part");
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&part)
-        .and_then(|mut out| out.write_all(&jpeg))
-        .and_then(|_| std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o600)))
-        .and_then(|_| std::fs::rename(&part, file));
-    if let Err(e) = written {
-        std::fs::remove_file(&part).ok();
-        return Err(format!("cannot write {file}: {e}"));
-    }
-    println!("{file}: the far screen through {host}, {width}x{height}");
     Ok(())
 }
 

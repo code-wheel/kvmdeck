@@ -36,9 +36,23 @@ pub const NO_SIGNAL_WHY: &str = "the far computer sends no picture: its screen i
 /// `"source": {"online": false, "real_resolution": "no_signal", "resolution": {"height": 0, "width": 0}}`,
 /// and every way of getting the picture was up and had nothing to give.
 /// A KVM that does not say, or whose video program is not running, counts as not known to be without one.
+/// Where it gives the resolution coming in (`real_resolution`, as a Comet does), that decides: a Comet
+/// showing its own video says `online` false with a picture coming in (see `uncaptured`).
 pub fn no_signal(state: &serde_json::Value) -> bool {
     let source = &state["result"]["streamer"]["source"];
-    source["online"] == false || source["real_resolution"] == "no_signal"
+    match source["real_resolution"].as_str() {
+        Some(coming_in) => coming_in == "no_signal",
+        None => source["online"] == false, // a PiKVM says it with online alone
+    }
+}
+
+/// Does the KVM say a picture comes in that nothing is capturing? A Comet showing its own video for its web
+/// page does: its WebRTC client answers for the video program, with `online` false and the resolution
+/// coming in, e.g. `"source": {"online": false, "real_resolution": "2560x1440@60", "resolution":
+/// {"height": 0, "width": 0}, ...}` (seen 2026-12-16). Its standard video program then has no stills.
+pub fn uncaptured(state: &serde_json::Value) -> bool {
+    let source = &state["result"]["streamer"]["source"];
+    source["online"] == false && source["real_resolution"].as_str().is_some_and(|coming_in| coming_in != "no_signal")
 }
 
 type Fingerprint = [u8; 32];
@@ -300,14 +314,15 @@ impl Kvm {
     ///
     /// The steps and their order are the page's own: the pipeline switch, then the format, then a wait
     /// until the KVM says its video program is up.
-    fn use_the_standard_video(&self) -> Result<(), String> {
+    pub fn use_the_standard_video(&self) -> Result<(), String> {
         self.token()?;
         self.set_param("gl_webrtc=false").ok();
         self.set_param("video_format=0").ok();
         let until = Instant::now() + Duration::from_secs(6);
         while Instant::now() < until {
             match self.streamer_state() {
-                Ok(state) if state["result"]["streamer"].is_null() => std::thread::sleep(Duration::from_millis(250)),
+                // Not running, or still the Comet's own video answering for it.
+                Ok(state) if state["result"]["streamer"].is_null() || uncaptured(&state) => std::thread::sleep(Duration::from_millis(250)),
                 _ => break, // up, or a KVM that does not tell: either way, go on
             }
         }
@@ -476,6 +491,62 @@ impl Kvm {
         }
     }
 
+    /// One still of the far screen, got the way a viewer gets it. A KVM's still is the latest picture of its
+    /// video program (uStreamer), and that runs only while some viewer asks for the picture: with nobody
+    /// watching it is off, and every still is "no picture" (read in a Comet's server code, and seen on one).
+    /// So this opens the live channel asking for the picture, and holds it while it waits for the program. A
+    /// GL.iNet KVM showing its own video for its web page keeps the program off whoever asks: when it says a
+    /// picture comes in that nothing captures, this switches it to its standard video for the look, and back
+    /// after. It never switches just to find out that no picture comes in.
+    /// Returns the KVM's JPEG, and whether it switched.
+    pub fn still_as_a_viewer(&self) -> Result<(Vec<u8>, bool), String> {
+        let (mut channel, _) = self.channel(true)?;
+        channel.get_mut().sock.set_read_timeout(Some(Duration::from_millis(100))).ok();
+        let mut switched = false;
+        let still = self.still_while_watching(&mut channel, &mut switched);
+        if switched {
+            self.set_param("gl_webrtc=true").ok(); // back as it was, for its web page
+        }
+        channel.close(None).ok();
+        channel.flush().ok();
+        still.map(|jpeg| (jpeg, switched))
+    }
+
+    fn still_while_watching(&self, channel: &mut Channel, switched: &mut bool) -> Result<Vec<u8>, String> {
+        // Asked for by a viewer, a KVM's video program has a still within a second (a Comet's did, at 0.8s).
+        // Before deciding why there is none, give it a moment to start and to know what comes in.
+        let mut since = Instant::now();
+        loop {
+            let why = match self.snapshot() {
+                Ok(jpeg) => return Ok(jpeg),
+                Err(why) if why != NO_PICTURE => return Err(why),
+                Err(why) => why,
+            };
+            let waited = since.elapsed();
+            if waited >= Duration::from_millis(1500) {
+                let state = self.streamer_state().unwrap_or_default();
+                if no_signal(&state) {
+                    return Err(NO_SIGNAL_WHY.into());
+                }
+                if !*switched && uncaptured(&state) {
+                    // A Comet showing its own video for its web page: switch to the standard video. Its first
+                    // still came 2.1s after the switch (2026-12-16).
+                    *switched = true;
+                    if let Ok(401 | 403) = self.set_param("gl_webrtc=false") {
+                        return Err(format!("{SIGNED_OUT}. Run: kvmdeck login {}", self.host));
+                    }
+                    since = Instant::now();
+                    continue;
+                }
+                if waited >= Duration::from_secs(if *switched { 15 } else { 6 }) {
+                    return Err(why);
+                }
+            }
+            drain(channel)?;
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
     /// Keep the sign-in from running out: open the live channel (which says the sign-in is in use) and wait
     /// for the KVM's answer to that. Sends no key. Returns the server's version as it states it.
     pub fn keep_signed_in(&self) -> Result<String, String> {
@@ -523,6 +594,19 @@ impl Kvm {
         // Short waits from here on, so a video that has gone quiet is noticed and checked on.
         socket.get_mut().sock.set_read_timeout(Some(Duration::from_secs(1))).ok();
         Ok(Video { socket, unanswered: 0 })
+    }
+}
+
+/// Read and drop what the KVM has sent on the live channel, so it never waits on us. Stops when nothing more
+/// has come within the channel's read timeout.
+fn drain(channel: &mut Channel) -> Result<(), String> {
+    loop {
+        match channel.read() {
+            Ok(Message::Close(_)) => return Err("the KVM closed the live channel".into()),
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return Ok(()),
+            Err(e) => return Err(format!("the live channel broke: {e}")),
+        }
     }
 }
 
@@ -750,6 +834,17 @@ mod tests {
         assert!(!no_signal(&state("null")), "a video program that is not running says nothing about the far computer");
         assert!(!no_signal(&state(r#"{"h264":{"online":true}}"#)), "a KVM that does not say is not taken to have none");
         assert!(!no_signal(&serde_json::Value::Null));
+        // What a real Comet said showing its own video, its far screen awake: not "no picture".
+        let own_video = state(
+            r#"{"source":{"captured_fps":0,"desired_fps":0,"online":false,"real_resolution":"2560x1440@60","resolution":{"height":0,"width":0}},"hdmi":{"out_signal":false,"signal":false},"encoder":{"quality":0,"type":"H264"}}"#,
+        );
+        assert!(!no_signal(&own_video), "a picture comes in: the KVM is only not capturing it");
+        assert!(uncaptured(&own_video));
+        let standard = state(r#"{"source":{"online":true,"real_resolution":"2560x1440@60","resolution":{"height":1080,"width":1920}},"h264":{},"sinks":{}}"#);
+        assert!(!no_signal(&standard) && !uncaptured(&standard));
+        let asleep = state(r#"{"source":{"online":false,"real_resolution":"no_signal","resolution":{"height":0,"width":0}}}"#);
+        assert!(!uncaptured(&asleep), "nothing comes in, so there is nothing to capture");
+        assert!(!uncaptured(&state(r#"{"source":{"online":false,"resolution":{"height":720,"width":1280}}}"#)), "a PiKVM never says it");
     }
 
     #[test]

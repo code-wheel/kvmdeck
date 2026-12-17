@@ -151,13 +151,7 @@ fn keep_channel(kvm: Arc<Kvm>, mut socket: Channel, todo: Receiver<String>, wake
 }
 
 fn decode(jpeg: &[u8]) -> Result<Frame, String> {
-    let mut decoder = zune_jpeg::JpegDecoder::new(jpeg);
-    let rgb = decoder.decode().map_err(|e| format!("the picture could not be read: {e}"))?;
-    let info = decoder.info().ok_or("the picture has no size")?;
-    let (width, height) = (info.width as u32, info.height as u32);
-    if width == 0 || height == 0 || rgb.len() != (width * height * 3) as usize {
-        return Err("the picture is not in a form kvmdeck can draw".into());
-    }
+    let (width, height, rgb) = crate::picture::decode(jpeg)?;
     Ok(Frame { width, height, rgb })
 }
 
@@ -443,6 +437,11 @@ fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProx
     // Best first: H.264 video is a small fraction of the bytes of the others. Then the run of JPEGs.
     // A way that the KVM does not have, or that never shows a picture in three tries, is given up on.
     let ways: [(&'static str, Show); 2] = [("live H.264", show_video), ("live JPEG", show_live)];
+    if skip_ways >= ways.len() {
+        // Held to stills: a Comet showing its own video for its web page has none to give (its video program
+        // is off), so switch it to the standard video, as the other ways do.
+        kvm.use_the_standard_video().ok();
+    }
     for (name, show) in ways.into_iter().skip(skip_ways) {
         let mut tries_with_no_picture = 0;
         while tries_with_no_picture < 3 {
