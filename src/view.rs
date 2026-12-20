@@ -675,22 +675,8 @@ impl App {
         let across = size.width as usize;
         match &self.frame {
             Some(frame) if rw > 0 && rh > 0 && buffer.len() == across * size.height as usize => {
-                // Which dot of the picture each column of the window shows.
-                let columns: Vec<usize> = (0..rw as u64).map(|x| (x * frame.width as u64 / rw as u64) as usize * 3).collect();
-                for y in 0..size.height {
-                    let row = &mut buffer[y as usize * across..(y as usize + 1) * across];
-                    if y < ry || y >= ry + rh {
-                        row.fill(BAR);
-                        continue;
-                    }
-                    let line = ((y - ry) as u64 * frame.height as u64 / rh as u64) as usize * frame.width as usize * 3;
-                    row[..rx as usize].fill(BAR);
-                    for (x, column) in columns.iter().enumerate() {
-                        let dot = &frame.rgb[line + column..line + column + 3];
-                        row[rx as usize + x] = (dot[0] as u32) << 16 | (dot[1] as u32) << 8 | dot[2] as u32;
-                    }
-                    row[(rx + rw) as usize..].fill(BAR);
-                }
+                buffer.fill(BAR);
+                crate::resize::fit(&frame.rgb, frame.width, frame.height, (rw, rh), &mut buffer, across, (rx, ry));
             }
             _ => buffer.fill(BAR),
         }

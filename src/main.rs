@@ -8,6 +8,7 @@ mod look;
 mod picture;
 mod probe;
 mod report;
+mod resize;
 mod share;
 mod update;
 mod view;
