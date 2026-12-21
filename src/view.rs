@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use tungstenite::Message;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
@@ -542,9 +542,24 @@ struct App {
     clipboard: Option<Result<(), String>>,
     /// Say everything in the title bar, not only what is out of the ordinary.
     full_title: bool,
+    /// The window has had its one chance to grow to the far screen's own size, at the first picture.
+    sized_to_picture: bool,
 }
 
 const BAR: u32 = 0x0020_2020;
+
+/// The size the window grows to when the far screen's first picture comes, or None to stay as it is.
+///
+/// The picture's own size, so that each of its dots is one of the window's and nothing is averaged away: when
+/// that is larger than the window, and fits on the screen with room left for the desktop's bars and the
+/// window's frame (a twentieth of the screen across, a tenth down). The window never shrinks by itself: a far
+/// screen smaller than the window is shown larger.
+fn size_to_grow_to(window: (u32, u32), picture: (u32, u32), screen: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let (across, down) = screen?;
+    let larger = picture.0 > window.0 || picture.1 > window.1;
+    let fits = picture.0 as u64 * 20 <= across as u64 * 19 && picture.1 as u64 * 10 <= down as u64 * 9;
+    (larger && fits).then_some(picture)
+}
 
 /// The best way of getting the picture, as the title names it. Nothing needs saying about it when it is in use.
 const BEST: &str = "live H.264";
@@ -651,6 +666,36 @@ impl App {
             clipboard: self.clipboard.as_ref(),
         };
         window.set_title(&title.text());
+    }
+
+    /// The first picture has come: grow the window to the far screen's own size, if it should (see
+    /// `size_to_grow_to`). Once only: after that, the window's size is the user's to choose.
+    fn grow_to_picture(&mut self, picture: (u32, u32)) {
+        let Some(window) = self.window.clone() else { return };
+        self.sized_to_picture = true;
+        let size = window.inner_size();
+        let screen = window.current_monitor().map(|monitor| (monitor.size().width, monitor.size().height));
+        if let Some((width, height)) = size_to_grow_to((size.width, size.height), picture, screen) {
+            self.resize_window(&window, (width, height));
+        }
+    }
+
+    /// Ctrl+Alt+0: the window becomes the far screen's own size, whatever size it is now.
+    fn snap_to_own_size(&mut self) {
+        let (Some(window), Some(frame)) = (self.window.clone(), self.frame.as_ref()) else { return };
+        let picture = (frame.width, frame.height);
+        if window.is_maximized() {
+            window.set_maximized(false);
+        }
+        self.resize_window(&window, picture);
+    }
+
+    fn resize_window(&mut self, window: &Window, (width, height): (u32, u32)) {
+        // Where the size is taken at once, no word of the change may follow: place the picture for it now.
+        if window.request_inner_size(PhysicalSize::new(width, height)).is_some() {
+            self.place_picture();
+            window.request_redraw();
+        }
     }
 
     fn place_picture(&mut self) {
@@ -763,6 +808,9 @@ impl ApplicationHandler<Wake> for App {
                 self.source = source;
                 self.trouble = trouble;
                 if let Some(frame) = frame {
+                    if !self.sized_to_picture {
+                        self.grow_to_picture((frame.width, frame.height));
+                    }
                     self.frame = Some(frame);
                     self.pictures += 1;
                 }
@@ -804,6 +852,11 @@ impl ApplicationHandler<Wake> for App {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
                 let Some(name) = input::key_name(code) else { return };
                 let message = match event.state {
+                    // The one key the window keeps for itself (Ctrl+Alt+0): the far screen's own size.
+                    ElementState::Pressed if self.focused && !is_synthetic && self.held.is_own_size_key(name) => {
+                        self.snap_to_own_size();
+                        None
+                    }
                     // Only a key pressed while this window has the keyboard is the far computer's business.
                     // A key already down when the window gets the keyboard (say the Alt of Alt+Tab) arrives
                     // here as a made-up press: passing it on would tap that key on the far computer.
@@ -932,6 +985,7 @@ pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize, full_title: bo
         ended: None,
         clipboard: None,
         full_title,
+        sized_to_picture: false,
     };
     // The shared clipboard is an extra: if it cannot start, the window works all the same and says why.
     let wake = event_loop.create_proxy();
@@ -965,6 +1019,26 @@ pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize, full_title: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_grows_to_a_larger_far_screens_own_size_when_it_fits() {
+        // A Comet's 2560x1440 in the window as it opens, on a 3840x2560 screen: every dot of the picture shown.
+        assert_eq!(size_to_grow_to((1280, 720), (2560, 1440), Some((3840, 2560))), Some((2560, 1440)));
+        // Larger one way only: still the picture's own size.
+        assert_eq!(size_to_grow_to((1280, 720), (1400, 600), Some((3840, 2160))), Some((1400, 600)));
+        // Right up to the room left for the desktop's bars and the window's frame, and no further.
+        assert_eq!(size_to_grow_to((1280, 720), (1520, 810), Some((1600, 900))), Some((1520, 810)));
+        assert_eq!(size_to_grow_to((1280, 720), (1522, 810), Some((1600, 900))), None);
+        assert_eq!(size_to_grow_to((1280, 720), (1520, 812), Some((1600, 900))), None);
+    }
+
+    #[test]
+    fn the_window_stays_as_it_is_when_the_far_screen_is_smaller_or_would_not_fit() {
+        assert_eq!(size_to_grow_to((1280, 720), (640, 480), Some((3840, 2560))), None, "a small far screen is shown larger, not in a small window");
+        assert_eq!(size_to_grow_to((1280, 720), (1280, 720), Some((3840, 2560))), None, "already its own size");
+        assert_eq!(size_to_grow_to((1280, 720), (2560, 1440), Some((1920, 1080))), None, "larger than the screen");
+        assert_eq!(size_to_grow_to((1280, 720), (2560, 1440), None), None, "no screen known");
+    }
 
     /// A title when all is well: the best picture, at full speed, with the keyboard here.
     fn well<'a>() -> Title<'a> {

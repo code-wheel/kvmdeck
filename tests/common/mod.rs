@@ -123,6 +123,8 @@ pub struct Fake {
     pub letting_in: Arc<AtomicBool>,
     /// The far computer's desktop. It stays as it is whatever is typed, unless a test asks otherwise.
     pub desktop: Arc<Desktop>,
+    /// The far screen's size: `PICTURE_SIZE` unless a test asks for another before a client connects.
+    pub picture_size: Arc<Mutex<(u16, u16)>>,
     pub stop: Arc<AtomicBool>,
     pub thread: Option<JoinHandle<()>>,
 }
@@ -177,6 +179,8 @@ impl Fake {
         let comet_video2 = comet_video.clone();
         let desktop = Arc::new(Desktop::default());
         let desktop2 = desktop.clone();
+        let picture_size = Arc::new(Mutex::new(PICTURE_SIZE));
+        let picture_size2 = picture_size.clone();
         let (sign_in_lasts, runs_out_at) = (Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
         let (lasts2, runs_out2) = (sign_in_lasts.clone(), runs_out_at.clone());
         let (viewers2, viewer_left2) = (Arc::new(AtomicUsize::new(0)), Arc::new(Mutex::new(None)));
@@ -205,6 +209,7 @@ impl Fake {
                             runs_out_at: runs_out2.clone(),
                             viewers: viewers2.clone(),
                             viewer_left: viewer_left2.clone(),
+                            picture_size: picture_size2.clone(),
                         };
                         std::thread::spawn(move || serve(stream, tls, seen, good, mode, lines));
                     }
@@ -232,6 +237,7 @@ impl Fake {
             cuts,
             letting_in,
             desktop,
+            picture_size,
             stop,
             thread: Some(thread),
         }
@@ -302,6 +308,7 @@ pub struct Lines {
     /// Live channels open that ask for the picture (`/api/ws`, `stream` not 0), and when the last one closed.
     viewers: Arc<AtomicUsize>,
     viewer_left: Arc<Mutex<Option<Instant>>>,
+    picture_size: Arc<Mutex<(u16, u16)>>,
 }
 
 /// Whether the KVM's standard video program (uStreamer) is running, as a Comet's server decides it (read in
@@ -483,7 +490,7 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         if !video_program_running(&lines) || !lines.signal.load(Ordering::SeqCst) {
             return answer(&mut s, "503 Service Unavailable", r#"{"ok": false, "result": {"error": "UnavailableError"}}"#);
         }
-        let jpeg = screen_jpeg(lines.desktop.terminal_open.load(Ordering::SeqCst));
+        let jpeg = far_screen_jpeg(lines.desktop.terminal_open.load(Ordering::SeqCst), *lines.picture_size.lock().unwrap());
         seen.lock().unwrap().pictures_served += 1;
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", jpeg.len()).ok();
         s.write_all(&jpeg).ok();
@@ -502,9 +509,10 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         }
         // What the real server says about its video: settings, and the video program (null while it is not running).
         let running = video_program_running(&lines);
+        let size = *lines.picture_size.lock().unwrap();
         // The source as a real Comet gave it with the far screen asleep, and with it awake.
         let source = if lines.signal.load(Ordering::SeqCst) {
-            serde_json::json!({ "online": true, "resolution": { "width": PICTURE_SIZE.0, "height": PICTURE_SIZE.1 } })
+            serde_json::json!({ "online": true, "resolution": { "width": size.0, "height": size.1 } })
         } else {
             serde_json::json!({ "online": false, "real_resolution": "no_signal", "resolution": { "height": 0, "width": 0 } })
         };
@@ -516,7 +524,7 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
                 // As a real Comet showing its own video answered (2026-12-16): its WebRTC client stands in for the
                 // video program, says what comes in, and that nothing is captured. (With no picture coming in it
                 // was not seen; taken to say "no_signal", as its video program does.)
-                let coming_in = if lines.signal.load(Ordering::SeqCst) { format!("{}x{}@60", PICTURE_SIZE.0, PICTURE_SIZE.1) } else { "no_signal".into() };
+                let coming_in = if lines.signal.load(Ordering::SeqCst) { format!("{}x{}@60", size.0, size.1) } else { "no_signal".into() };
                 serde_json::json!({
                     "source": { "online": false, "real_resolution": coming_in, "resolution": { "width": 0, "height": 0 }, "captured_fps": 0 },
                     "hdmi": { "out_signal": false, "signal": false },
@@ -560,10 +568,11 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         // Like the real server: first what it can send, then, once asked to start, one frame a message:
         // a 1, then whether it is a key frame, then the H.264 bytes.
         ws.send(Message::Text(r#"{"event_type": "media", "event": {"video": {"h264": {"profile_level_id": "42E01F"}}}}"#.into())).ok();
+        let size = *lines.picture_size.lock().unwrap();
         let far_screen = |terminal: bool| {
             openh264::formats::YUVBuffer::from_rgb_source(openh264::formats::RgbSliceU8::new(
-                &screen_rgb(terminal),
-                (PICTURE_SIZE.0 as usize, PICTURE_SIZE.1 as usize),
+                &far_screen_rgb(terminal, size),
+                (size.0 as usize, size.1 as usize),
             ))
         };
         let (mut showing, mut screen) = (false, far_screen(false));
@@ -642,7 +651,7 @@ pub fn serve(stream: TcpStream, tls: Arc<rustls::ServerConfig>, seen: Arc<Mutex<
         write!(s, "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace;boundary=boundarydonotcross\r\nConnection: close\r\n\r\n").ok();
         let cuts_at_start = lines.cuts.load(Ordering::SeqCst);
         while token_good.load(Ordering::SeqCst) && lines.cuts.load(Ordering::SeqCst) == cuts_at_start && lines.signal.load(Ordering::SeqCst) {
-            let jpeg = screen_jpeg(lines.desktop.terminal_open.load(Ordering::SeqCst));
+            let jpeg = far_screen_jpeg(lines.desktop.terminal_open.load(Ordering::SeqCst), *lines.picture_size.lock().unwrap());
             let sent = write!(s, "--boundarydonotcross\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nX-Timestamp: 0.0\r\n\r\n", jpeg.len())
                 .and_then(|_| s.write_all(&jpeg))
                 .and_then(|_| s.write_all(b"\r\n"))
@@ -786,7 +795,12 @@ pub fn picture_rgb() -> Vec<u8> {
 /// The far screen, with a terminal open on it or not: a black box in the middle, a quarter of the screen
 /// across and a quarter down. The middle of each block stays clear of it.
 pub fn screen_rgb(terminal: bool) -> Vec<u8> {
-    let (w, h) = (PICTURE_SIZE.0 as usize, PICTURE_SIZE.1 as usize);
+    far_screen_rgb(terminal, PICTURE_SIZE)
+}
+
+/// The same, at another size.
+pub fn far_screen_rgb(terminal: bool, size: (u16, u16)) -> Vec<u8> {
+    let (w, h) = (size.0 as usize, size.1 as usize);
     let mut rgb = Vec::with_capacity(w * h * 3);
     for y in 0..h {
         for x in 0..w {
@@ -808,7 +822,12 @@ pub fn picture() -> Vec<u8> {
 /// The far screen as a JPEG, with a terminal open on it or not, made as a Comet makes its stills: in
 /// limited range (black at 16, white at 235; BT.601), which a JPEG reader takes as full range.
 pub fn screen_jpeg(terminal: bool) -> Vec<u8> {
-    let ycbcr: Vec<u8> = screen_rgb(terminal)
+    far_screen_jpeg(terminal, PICTURE_SIZE)
+}
+
+/// The same, at another size.
+pub fn far_screen_jpeg(terminal: bool, size: (u16, u16)) -> Vec<u8> {
+    let ycbcr: Vec<u8> = far_screen_rgb(terminal, size)
         .as_chunks::<3>()
         .0
         .iter()
@@ -820,6 +839,6 @@ pub fn screen_jpeg(terminal: bool) -> Vec<u8> {
         })
         .collect();
     let mut jpeg = Vec::new();
-    jpeg_encoder::Encoder::new(&mut jpeg, 95).encode(&ycbcr, PICTURE_SIZE.0, PICTURE_SIZE.1, jpeg_encoder::ColorType::Ycbcr).unwrap();
+    jpeg_encoder::Encoder::new(&mut jpeg, 95).encode(&ycbcr, size.0, size.1, jpeg_encoder::ColorType::Ycbcr).unwrap();
     jpeg
 }

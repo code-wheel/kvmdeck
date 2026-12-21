@@ -106,6 +106,11 @@ uses the sign-in it has.
 - **In the window, keys go to the far computer by position,** so the far computer's own layout applies. Keys
   your desktop takes for itself (Alt+Tab, the Super key) do not reach it: send those from a terminal with
   `kvmdeck key HOST AltLeft+Tab` or `kvmdeck key HOST MetaLeft`.
+- **The window takes the far screen's own size** when the first picture comes, if the far screen is larger
+  than the window and fits on yours. Each dot of the picture is then one of the window's: the sharpest the
+  picture can be. Resized, the picture is fitted to the window, and **Ctrl+Alt+0** brings the window back to
+  the far screen's own size. That 0 is the one key the window keeps for itself: the Ctrl and Alt before it
+  still reach the far computer, pressed and let go with nothing between.
 - **US layout.** A character it cannot type stops the whole text, so nothing goes missing quietly.
 
 ## Shared clipboard
