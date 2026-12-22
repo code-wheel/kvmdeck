@@ -71,6 +71,15 @@ impl Held {
         buttons.chain(keys).collect()
     }
 
+    /// Whether `key`, going down now, is the one key the window keeps for itself: the 0 of Ctrl+Alt+0, which
+    /// brings the window back to the far screen's own size. It is not passed on, and so neither is its
+    /// release. The Ctrl and Alt before it were, as every key is when it goes down: the far computer sees
+    /// them pressed and let go with nothing between.
+    pub fn is_own_size_key(&self, key: &str) -> bool {
+        let down = |names: [&str; 2]| names.iter().any(|name| self.keys.contains(name));
+        key == "Digit0" && down(["ControlLeft", "ControlRight"]) && down(["AltLeft", "AltRight"])
+    }
+
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.buttons.is_empty()
@@ -268,6 +277,24 @@ mod tests {
         assert!(held.is_empty());
         assert!(held.let_go().is_empty(), "nothing is released twice");
         assert!(held.key_down("KeyW").is_some(), "a key can be pressed again after being let go");
+    }
+
+    #[test]
+    fn ctrl_alt_0_is_kept_by_the_window_and_nothing_else_is() {
+        let mut held = Held::default();
+        assert!(!held.is_own_size_key("Digit0"), "a plain 0 goes to the far computer");
+        held.key_down("ControlLeft");
+        assert!(!held.is_own_size_key("Digit0"), "Ctrl+0 goes to the far computer");
+        held.key_down("AltRight");
+        assert!(held.is_own_size_key("Digit0"));
+        assert!(!held.is_own_size_key("Digit1"), "Ctrl+Alt+1 goes to the far computer");
+        assert!(!held.is_own_size_key("Numpad0"), "Ctrl+Alt with the keypad's 0 goes to the far computer");
+        held.key_up("ControlLeft");
+        held.key_down("ControlRight");
+        assert!(held.is_own_size_key("Digit0"), "either Ctrl, either Alt");
+        held.key_up("AltRight");
+        held.key_down("ShiftLeft");
+        assert!(!held.is_own_size_key("Digit0"), "Ctrl+Shift+0 goes to the far computer");
     }
 
     #[test]

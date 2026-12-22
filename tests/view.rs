@@ -363,6 +363,66 @@ fn the_window_shows_the_picture_and_carries_keys_and_mouse_and_lets_go_when_it_l
     assert!(down.is_empty(), "left down on the far computer: {down:?}");
 }
 
+/// The window's inside: width and height.
+fn size(window: &Window) -> (i32, i32) {
+    let (_, _, w, h) = window.place();
+    (w, h)
+}
+
+/// Ctrl+Alt+0 was pressed in the window: Ctrl and Alt reached the far computer, down then up, and the 0 never did.
+fn assert_only_ctrl_and_alt_went(fake: &Fake) {
+    wait_for("Ctrl and Alt to be let go", 5, || keys(fake).len() >= 4);
+    std::thread::sleep(Duration::from_millis(300));
+    let sent = keys(fake);
+    assert!(!sent.iter().any(|(name, _)| name == "Digit0"), "the 0 of Ctrl+Alt+0 is the window's, not the far computer's: {sent:?}");
+    assert_eq!(sent.len(), 4, "only Ctrl and Alt, down and up: {sent:?}");
+    assert_eq!(sent[..2], [key("ControlLeft", true), key("AltLeft", true)], "{sent:?}");
+    let mut ups = sent[2..].to_vec();
+    ups.sort();
+    assert_eq!(ups, [key("AltLeft", false), key("ControlLeft", false)], "{sent:?}");
+}
+
+#[test]
+#[ignore = "makes real key presses: run it with e2e/view-test.sh"]
+fn a_far_screen_larger_than_the_window_gets_a_window_its_own_size_and_ctrl_alt_0_brings_it_back() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    // Larger than the window as it opens (1280x720), and it fits on this hidden screen (1600x900).
+    *fake.picture_size.lock().unwrap() = (1400, 788);
+    sign_in(&fake, &dir);
+    let window = Window::open(&fake, &dir);
+    wait_for("the window to grow to the far screen's own size", 5, || size(&window) == (1400, 788));
+    assert!(window.title().contains("1400x788"), "the picture should be the far screen's, at its size: {}", window.title());
+    assert_picture(&window);
+
+    // Made smaller by hand, it stays so: the window grows by itself once only, at the first picture.
+    xdo(&["windowsize", &window.id, "700", "394"]);
+    wait_for("the window to take the size it was given", 5, || size(&window) == (700, 394));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(size(&window), (700, 394), "a size chosen by hand must stay");
+
+    // Ctrl+Alt+0 brings it back to the far screen's own size.
+    window.input(&["key", "ctrl+alt+0"]);
+    wait_for("Ctrl+Alt+0 to bring the window back to the far screen's own size", 5, || size(&window) == (1400, 788));
+    assert_only_ctrl_and_alt_went(&fake);
+    assert_picture(&window);
+}
+
+#[test]
+#[ignore = "makes real key presses: run it with e2e/view-test.sh"]
+fn a_far_screen_smaller_than_the_window_leaves_it_as_it_is_and_ctrl_alt_0_gives_it_the_far_screens_size() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let window = Window::open(&fake, &dir);
+    // The stand-in's far screen is 320x180: shown larger, in the window as it opens.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(size(&window), (1280, 720), "the window must not shrink by itself to a small far screen");
+
+    window.input(&["key", "ctrl+alt+0"]);
+    wait_for("Ctrl+Alt+0 to make the window the far screen's own size", 5, || size(&window) == (PICTURE_SIZE.0 as i32, PICTURE_SIZE.1 as i32));
+    assert_only_ctrl_and_alt_went(&fake);
+    assert_picture(&window);
+}
+
 #[test]
 #[ignore = "makes real key presses: run it with e2e/view-test.sh"]
 fn stopping_the_window_from_outside_lets_go_of_a_held_key() {
