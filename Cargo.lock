@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "kvmdeck"
-version = "0.1.3-dev"
+version = "0.1.4-dev"
 dependencies = [
  "arboard",
  "ctrlc",
