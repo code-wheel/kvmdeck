@@ -41,7 +41,7 @@ x.XOpenDisplay.restype = ctypes.c_void_p
 x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
 x.XInternAtom.restype = ctypes.c_ulong
 x.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
-x.XFlush.argtypes = [ctypes.c_void_p]
+x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
 class Message(ctypes.Structure):
     _fields_ = [("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int), ("display", ctypes.c_void_p),
                 ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong), ("format", ctypes.c_int), ("data", ctypes.c_long * 5)]
@@ -53,7 +53,10 @@ event.message.type, event.message.window, event.message.format = 33, window, 32
 event.message.message_type = x.XInternAtom(display, b"WM_PROTOCOLS", 0)
 event.message.data[0] = x.XInternAtom(display, b"WM_DELETE_WINDOW", 0)
 x.XSendEvent(display, window, 0, 0, ctypes.byref(event))
-x.XFlush(display)
+# Wait until the X server has taken the request, not only until it is sent. A script that exits straight after
+# sending can be dropped by a busy server before it reads the request, and the window never hears it (a CI stall,
+# 2026-12-22: 12 of 40 runs on two busy cores, none with this wait).
+x.XSync(display, 0)
 "#;
 
 /// The colours at the middle of each quarter of a part of the screen. Keeps the screenshot too.
