@@ -162,6 +162,9 @@ data on that: it counts keys never let go.
    read" flickering in the title. Now the decoder is never flushed. Each picture comes out when the next
    frame goes in: one frame later, which on a Comet is a sixtieth of a second, since it sends frames even
    when the screen is still. Found with `kvmdeck report`, a capture of the frames, and the decoder's own log.
+   Those pictures of a still screen are compared with the last one as they leave the decoder: one that is the
+   same is counted for the title and goes no further, and at its own size a picture is copied, not weighed.
+   (Drawing each of them again took an open window about a whole core, 2026-12-25.)
    Three ways, best first. **H.264** over the KVM's own route for it (`/api/media/ws`): one frame a message,
    decoded here with OpenH264; a small fraction of the bytes of the others. **The run of JPEGs**
    (`/streamer/stream`, as uStreamer sends it): one thread only reads, so pictures never pile up unread, and

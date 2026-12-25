@@ -6,7 +6,7 @@
 //! them but not others when it grows it, so text looks uneven. Here each dot of the window is made from
 //! the picture's dots under it instead: their average, weighted by how much of each it covers, when the
 //! picture shrinks; a blend of the two nearest each way when it grows. At the picture's own size each dot
-//! is the picture's, unchanged.
+//! is the picture's, unchanged, so there it is only copied.
 
 /// How one line of the window's dots is made from a line of the picture's: for each, the first of the
 /// picture's dots it takes from, and how much of it and of each after it, out of [`WHOLE`].
@@ -53,15 +53,35 @@ impl Taps {
 }
 
 /// A picture (`width` by `height`, three bytes a dot: red, green, blue) made `to.0` by `to.1` dots, into
-/// `out`: one u32 a dot (0x00RRGGBB), `stride` of them a row, its first dot at `at`. The picture's rows
-/// are shared out between a few threads.
+/// `out`: one u32 a dot (0x00RRGGBB), `stride` of them a row, its first dot at `at`.
 pub fn fit(rgb: &[u8], width: u32, height: u32, to: (u32, u32), out: &mut [u32], stride: usize, at: (u32, u32)) {
     let (width, height, to_width, to_height) = (width as usize, height as usize, to.0 as usize, to.1 as usize);
     if width == 0 || height == 0 || to_width == 0 || to_height == 0 || rgb.len() < width * height * 3 {
         return;
     }
+    if (width, height) == (to_width, to_height) {
+        copy(rgb, width, out, stride, (at.0 as usize, at.1 as usize));
+    } else {
+        weigh(rgb, (width, height), (to_width, to_height), out, stride, (at.0 as usize, at.1 as usize));
+    }
+}
+
+/// The picture at its own size: the same dots as `weigh` makes there, for about a twentieth of the work.
+fn copy(rgb: &[u8], width: usize, out: &mut [u32], stride: usize, at: (usize, usize)) {
+    for (row, source) in out[at.1 * stride..].chunks_mut(stride).zip(rgb.chunks_exact(width * 3)) {
+        for (dot, from) in row[at.0..at.0 + width].iter_mut().zip(source.as_chunks::<3>().0) {
+            *dot = (from[0] as u32) << 16 | (from[1] as u32) << 8 | from[2] as u32;
+        }
+    }
+}
+
+/// The picture at any other size, each dot blended from those under it. Its rows are shared out between a
+/// few threads.
+fn weigh(rgb: &[u8], (width, height): (usize, usize), (to_width, to_height): (usize, usize), out: &mut [u32], stride: usize, at: (usize, usize)) {
+    #[cfg(test)]
+    tests::WEIGHED.set(tests::WEIGHED.get() + 1);
     let (across, down) = (Taps::new(width, to_width), Taps::new(height, to_height));
-    let rows = &mut out[at.1 as usize * stride..];
+    let rows = &mut out[at.1 * stride..];
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
     let band = to_height.div_ceil(threads);
     std::thread::scope(|scope| {
@@ -82,7 +102,7 @@ pub fn fit(rgb: &[u8], width: u32, height: u32, to: (u32, u32), out: &mut [u32],
                             *sum += value as u32 * weight;
                         }
                     }
-                    for (x, dot) in row[at.0 as usize..at.0 as usize + to_width].iter_mut().enumerate() {
+                    for (x, dot) in row[at.0..at.0 + to_width].iter_mut().enumerate() {
                         let (mut red, mut green, mut blue) = (0u64, 0u64, 0u64);
                         for (k, &weight) in across.weights[x].iter().enumerate() {
                             let from = &line[(across.first[x] + k) * 3..][..3];
@@ -102,6 +122,26 @@ pub fn fit(rgb: &[u8], width: u32, height: u32, to: (u32, u32), out: &mut [u32],
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How many pictures this test has had weighed, not copied.
+        pub static WEIGHED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn at_its_own_size_the_picture_is_copied_and_comes_out_as_weighing_it_would() {
+        let (width, height) = (37, 21);
+        let rgb: Vec<u8> = (0..width * height * 3).map(|i| (i * 31 % 256) as u8).collect();
+        let (mut copied, mut weighed) = (vec![7u32; 45 * 30], vec![7u32; 45 * 30]);
+        fit(&rgb, width as u32, height as u32, (width as u32, height as u32), &mut copied, 45, (3, 4));
+        assert_eq!(WEIGHED.get(), 0, "at its own size there is nothing to weigh");
+        weigh(&rgb, (width, height), (width, height), &mut weighed, 45, (3, 4));
+        assert!(copied == weighed, "the copy differs from the weighed picture");
+        // One dot off either way is another size, and is weighed.
+        fit(&rgb, width as u32, height as u32, (width as u32, height as u32 - 1), &mut copied, 45, (3, 4));
+        fit(&rgb, width as u32, height as u32, (width as u32 - 1, height as u32), &mut copied, 45, (3, 4));
+        assert_eq!(WEIGHED.get(), 3);
+    }
 
     /// A picture of grey dots, one row, made `to` dots across and one down: the greys that come out.
     fn grey_row(greys: &[u8], to: u32) -> Vec<u8> {

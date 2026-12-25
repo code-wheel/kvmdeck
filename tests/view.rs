@@ -70,6 +70,28 @@ for px, py in ((w // 4, h // 4), (3 * w // 4, h // 4), (w // 4, 3 * h // 4), (3 
     print(*picture.getpixel((px, py))[:3])
 "#;
 
+/// Paint a red square in the middle of a window from outside it, or (`uncover`) tell the window that its middle
+/// was uncovered. The program knows nothing of the paint, so it stays until the program draws again.
+const DAUB: &str = r#"
+import ctypes, sys
+x = ctypes.CDLL("libX11.so.6")
+x.XOpenDisplay.restype = ctypes.c_void_p
+x.XCreateGC.restype = ctypes.c_void_p
+x.XCreateGC.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+x.XSetForeground.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+x.XFillRectangle.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint]
+x.XClearArea.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_int]
+x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+display, window, left, top = x.XOpenDisplay(None), int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+if sys.argv[4] == "uncover":
+    x.XClearArea(display, window, left, top, 20, 20, 1)
+else:
+    gc = x.XCreateGC(display, window, 0, None)
+    x.XSetForeground(display, gc, 0xff0000)
+    x.XFillRectangle(display, window, gc, left, top, 20, 20)
+x.XSync(display, 0)
+"#;
+
 /// The window under test. When it goes, the program is stopped and held test keys are let go.
 struct Window {
     child: Child,
@@ -408,6 +430,53 @@ fn a_far_screen_larger_than_the_window_gets_a_window_its_own_size_and_ctrl_alt_0
     wait_for("Ctrl+Alt+0 to bring the window back to the far screen's own size", 5, || size(&window) == (1400, 788));
     assert_only_ctrl_and_alt_went(&fake);
     assert_picture(&window);
+}
+
+/// The colour on the screen at a place inside the window.
+fn dot(window: &Window, x: i32, y: i32) -> String {
+    let (left, top, _, _) = window.place();
+    let script = "import sys\nfrom PIL import ImageGrab\nx, y = map(int, sys.argv[1:])\nprint(*ImageGrab.grab(bbox=(x, y, x + 1, y + 1)).getpixel((0, 0))[:3])";
+    python(script, &[&(left + x).to_string(), &(top + y).to_string()]).trim().to_string()
+}
+
+#[test]
+#[ignore = "needs a private screen: run it with e2e/view-test.sh"]
+fn a_picture_that_did_not_change_is_not_drawn_again_and_one_that_did_or_was_uncovered_is() {
+    const RED: &str = "255 0 0";
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let window = Window::open(&fake, &dir);
+    let (_, _, w, h) = window.place();
+    let (x, y) = (w / 2 - 10, h / 2 - 10);
+    let daub = |how: &str| python(DAUB, &[&window.id, &x.to_string(), &y.to_string(), how]);
+    let red = || dot(&window, x + 10, y + 10) == RED;
+    // The encoder may go on sharpening a still picture for a moment. Once it has settled, paint stays.
+    wait_for("paint on a still picture to stay for a second", 20, || {
+        daub("paint");
+        std::thread::sleep(Duration::from_secs(1));
+        red()
+    });
+
+    // Pictures go on coming all the while, and the title goes on counting them.
+    let sent = fake.seen.lock().unwrap().video_frames_sent;
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(red(), "a picture the same as the last one was drawn again");
+    let came = fake.seen.lock().unwrap().video_frames_sent - sent;
+    assert!(came > 20, "the stand-in should have gone on sending pictures, it sent {came}");
+    let title = window.title();
+    let rate: u32 = title.split(" pictures a second").next().and_then(|t| t.rsplit(' ').next()).and_then(|n| n.parse().ok()).unwrap();
+    assert!(rate >= 8, "unchanged pictures must still be counted: {title}");
+
+    // Uncovered, the window draws the picture it has.
+    daub("uncover");
+    wait_for("the uncovered window to be drawn again", 5, || !red());
+    assert_picture(&window);
+
+    // A changed picture is drawn: a terminal opens on the far screen, a black box in its middle.
+    daub("paint");
+    assert!(red());
+    fake.desktop.terminal_open.store(true, std::sync::atomic::Ordering::SeqCst);
+    wait_for("the changed picture to be drawn", 5, || dot(&window, x + 10, y + 10).split(' ').all(|part| part.parse::<i32>().unwrap() < 40));
 }
 
 #[test]
