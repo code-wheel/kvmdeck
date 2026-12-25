@@ -49,6 +49,9 @@ struct Shared {
     source: &'static str,
     /// Bytes of picture data taken in since the window last looked.
     bytes: u64,
+    /// Pictures that came since the window last looked and were the same as the one before: nothing to draw,
+    /// but they count as pictures.
+    same: u32,
     /// Why each better way of getting the picture was given up, for the title to show.
     given_up: Vec<String>,
 }
@@ -179,8 +182,41 @@ enum Live {
 }
 
 /// Hands a picture (or the reason there is none) to the window, with how it came and how many bytes it took.
-/// False when the window is gone.
-type Publish<'a> = dyn Fn(Result<Frame, String>, &'static str, usize) -> bool + 'a;
+/// `Ok(None)` is a picture the same as the last one handed over. False when the window is gone.
+type Publish<'a> = dyn Fn(Result<Option<Frame>, String>, &'static str, usize) -> bool + 'a;
+
+/// The last picture of the video that was handed to the window, as the decoder gave it: brightness and the
+/// two colours, each its rows with no padding.
+#[derive(Default)]
+struct LastPicture {
+    size: (usize, usize),
+    planes: [Vec<u8>; 3],
+}
+
+/// The rows of one plane of a decoded picture, without the padding at the end of each.
+fn rows((plane, stride, (width, height)): (&[u8], usize, (usize, usize))) -> impl Iterator<Item = &[u8]> {
+    (0..height).map(move |y| &plane[y * stride..][..width])
+}
+
+impl LastPicture {
+    /// Whether this picture differs from the last one, which it then takes the place of. A KVM goes on
+    /// sending pictures of a screen that is not changing (a Comet 60 a second), and turning each into red,
+    /// green and blue and drawing it costs many times what this look does.
+    fn changes_to(&mut self, picture: &impl YUVSource) -> bool {
+        let (size, strides) = (picture.dimensions(), picture.strides());
+        let half = (size.0 / 2, size.1 / 2);
+        let new = [(picture.y(), strides.0, size), (picture.u(), strides.1, half), (picture.v(), strides.2, half)];
+        let same = self.size == size && new.iter().zip(&self.planes).all(|(&new, last)| rows(new).eq(last.chunks_exact(new.2 .0.max(1))));
+        if !same {
+            self.size = size;
+            for (&new, last) in new.iter().zip(&mut self.planes) {
+                last.clear();
+                rows(new).for_each(|row| last.extend_from_slice(row));
+            }
+        }
+        !same
+    }
+}
 
 /// One way of getting the picture: runs for as long as that way works.
 type Show = fn(&Kvm, &Publish, &AtomicBool) -> Live;
@@ -221,6 +257,8 @@ fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
     // What came before the first picture, in case none ever does: that is what tells us why.
     let (mut opened, mut frames, mut first, mut trouble) = (Instant::now(), 0, Vec::<Vec<u8>>::new(), String::new());
     let mut tried_afresh = false;
+    // Starts empty each time the video is opened, so the first picture of a new connection is always drawn.
+    let mut last = LastPicture::default();
     while !stop.load(Ordering::SeqCst) {
         if !showed_pictures && !tried_afresh && frames > 0 && opened.elapsed() > Duration::from_secs(4) {
             // Frames come but no picture. Two causes can be put right from here, and both end in starting the
@@ -284,11 +322,14 @@ fn show_video(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
             }
         };
         bad_in_a_row = 0;
-        let (width, height) = picture.dimensions();
-        let mut rgb = vec![0; width * height * 3];
-        picture.write_rgb8(&mut rgb);
+        let frame = last.changes_to(&picture).then(|| {
+            let (width, height) = picture.dimensions();
+            let mut rgb = vec![0; width * height * 3];
+            picture.write_rgb8(&mut rgb);
+            Frame { width: width as u32, height: height as u32, rgb }
+        });
         showed_pictures = true;
-        if !publish(Ok(Frame { width: width as u32, height: height as u32, rgb }), "live H.264", std::mem::take(&mut bytes)) {
+        if !publish(Ok(frame), "live H.264", std::mem::take(&mut bytes)) {
             break;
         }
     }
@@ -346,7 +387,7 @@ fn show_live(kvm: &Kvm, publish: &Publish, stop: &AtomicBool) -> Live {
         match frame {
             Ok(frame) => {
                 showed_pictures = true;
-                if !publish(Ok(frame), "live JPEG", bytes) {
+                if !publish(Ok(Some(frame)), "live JPEG", bytes) {
                     newest.unwanted.store(true, Ordering::SeqCst);
                     return Live::Stopped;
                 }
@@ -419,14 +460,17 @@ fn wait_for_signal(kvm: &Kvm, publish: &Publish, source: &'static str, wake: &Ev
 fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProxy<Wake>, stop: Arc<AtomicBool>, skip_ways: usize) {
     // Hand a picture (or the reason there is none) to the window, with how it came and how many bytes it
     // took to get. False when the window is gone.
-    let publish = |result: Result<Frame, String>, source: &'static str, bytes: usize| -> bool {
+    let publish = |result: Result<Option<Frame>, String>, source: &'static str, bytes: usize| -> bool {
         {
             let mut shared = shared.lock().unwrap();
             shared.source = source;
             shared.bytes += bytes as u64;
             match result {
                 Ok(frame) => {
-                    shared.frame = Some(frame);
+                    match frame {
+                        Some(frame) => shared.frame = Some(frame),
+                        None => shared.same += 1, // one still waiting to be drawn goes on waiting
+                    }
                     shared.trouble = None;
                 }
                 Err(why) => shared.trouble = Some(why),
@@ -506,7 +550,7 @@ fn fetch_pictures(kvm: Arc<Kvm>, shared: Arc<Mutex<Shared>>, wake: EventLoopProx
                 Signal::There => {}
             }
         }
-        if !publish(still, "stills", bytes) {
+        if !publish(still.map(Some), "stills", bytes) {
             return; // the window is gone
         }
         std::thread::sleep(if failed { Duration::from_millis(500) } else { Duration::from_millis(15).saturating_sub(began.elapsed()) });
@@ -796,6 +840,7 @@ impl ApplicationHandler<Wake> for App {
                 let (frame, trouble, source) = {
                     let mut shared = self.shared.lock().unwrap();
                     self.bytes += std::mem::take(&mut shared.bytes);
+                    self.pictures += std::mem::take(&mut shared.same);
                     if shared.given_up.len() != self.given_up.len() {
                         self.given_up = shared.given_up.clone();
                     }
@@ -807,6 +852,7 @@ impl ApplicationHandler<Wake> for App {
                 }
                 self.source = source;
                 self.trouble = trouble;
+                let mut redraw = frame.is_some();
                 if let Some(frame) = frame {
                     if !self.sized_to_picture {
                         self.grow_to_picture((frame.width, frame.height));
@@ -817,7 +863,7 @@ impl ApplicationHandler<Wake> for App {
                 if self.trouble.as_deref().is_some_and(|why| why.starts_with(conn::NO_SIGNAL)) {
                     // What is drawn is no longer the far screen. Better a dark window that says why than a
                     // picture that looks alive and is not. (That goes for one that came just before the news.)
-                    self.frame = None;
+                    redraw |= self.frame.take().is_some();
                 }
                 if self.since.elapsed() >= Duration::from_secs(1) {
                     let seconds = self.since.elapsed().as_secs_f64();
@@ -829,9 +875,11 @@ impl ApplicationHandler<Wake> for App {
                 } else if changed {
                     self.retitle();
                 }
-                self.place_picture();
-                if let Some(window) = &self.window {
-                    window.request_redraw();
+                if redraw {
+                    self.place_picture();
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                 }
             }
         }
@@ -1038,6 +1086,64 @@ mod tests {
         assert_eq!(size_to_grow_to((1280, 720), (1280, 720), Some((3840, 2560))), None, "already its own size");
         assert_eq!(size_to_grow_to((1280, 720), (2560, 1440), Some((1920, 1080))), None, "larger than the screen");
         assert_eq!(size_to_grow_to((1280, 720), (2560, 1440), None), None, "no screen known");
+    }
+
+    /// A decoded picture whose rows are followed by padding, as the decoder's are.
+    struct Decoded {
+        size: (usize, usize),
+        planes: [Vec<u8>; 3],
+    }
+
+    const PADDING: usize = 3;
+
+    fn decoded(size: (usize, usize), y: [u8; 8], u: [u8; 2], v: [u8; 2], padding: u8) -> Decoded {
+        let padded = |plane: &[u8], width: usize| plane.chunks(width).flat_map(|row| [row, &[padding; PADDING]].concat()).collect();
+        Decoded { size, planes: [padded(&y, size.0), padded(&u, size.0 / 2), padded(&v, size.0 / 2)] }
+    }
+
+    impl YUVSource for Decoded {
+        fn dimensions(&self) -> (usize, usize) {
+            self.size
+        }
+        fn strides(&self) -> (usize, usize, usize) {
+            (self.size.0 + PADDING, self.size.0 / 2 + PADDING, self.size.0 / 2 + PADDING)
+        }
+        fn y(&self) -> &[u8] {
+            &self.planes[0]
+        }
+        fn u(&self) -> &[u8] {
+            &self.planes[1]
+        }
+        fn v(&self) -> &[u8] {
+            &self.planes[2]
+        }
+    }
+
+    const Y: [u8; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+
+    #[test]
+    fn a_picture_the_same_as_the_last_one_is_no_change() {
+        let mut last = LastPicture::default();
+        assert!(last.changes_to(&decoded((4, 2), Y, [100, 110], [120, 130], 0)), "the first picture is always new");
+        assert!(!last.changes_to(&decoded((4, 2), Y, [100, 110], [120, 130], 0)));
+        assert!(!last.changes_to(&decoded((4, 2), Y, [100, 110], [120, 130], 9)), "what lies past the end of a row is not the picture");
+    }
+
+    #[test]
+    fn one_dot_of_brightness_or_colour_or_another_shape_is_a_change() {
+        let mut last = LastPicture::default();
+        let first = decoded((4, 2), Y, [100, 110], [120, 130], 0);
+        last.changes_to(&first);
+        for other in [
+            decoded((4, 2), [10, 20, 30, 40, 50, 60, 70, 81], [100, 110], [120, 130], 0),
+            decoded((4, 2), Y, [100, 111], [120, 130], 0),
+            decoded((4, 2), Y, [100, 110], [120, 131], 0),
+            decoded((2, 4), Y, [100, 110], [120, 130], 0),
+        ] {
+            assert!(last.changes_to(&other), "a change must be drawn");
+            assert!(!last.changes_to(&other), "and is then the picture to compare with");
+            assert!(last.changes_to(&first), "going back is a change too");
+        }
     }
 
     /// A title when all is well: the best picture, at full speed, with the keyboard here.
