@@ -9,7 +9,8 @@
 //! is the picture's, unchanged, so there it is only copied.
 
 /// How one line of the window's dots is made from a line of the picture's: for each, the first of the
-/// picture's dots it takes from, and how much of it and of each after it, out of [`WHOLE`].
+/// picture's dots it takes from, and how much of it and of each after it, out of [`WHOLE`]. Every dot has
+/// the same number of weights, some of them 0, so that `blend` can be compiled for that number.
 struct Taps {
     first: Vec<usize>,
     weights: Vec<Vec<u32>>,
@@ -48,6 +49,18 @@ impl Taps {
             first.push(shares[0].0);
             weights.push(whole);
         }
+        let most = weights.iter().map(Vec::len).max().unwrap_or(0);
+        for (first, weights) in first.iter_mut().zip(&mut weights) {
+            while weights.len() < most {
+                // A 0 goes after the others, or before them at the picture's edge.
+                if *first + weights.len() < from {
+                    weights.push(0);
+                } else {
+                    *first -= 1;
+                    weights.insert(0, 0);
+                }
+            }
+        }
         Taps { first, weights }
     }
 }
@@ -76,7 +89,7 @@ fn copy(rgb: &[u8], width: usize, out: &mut [u32], stride: usize, at: (usize, us
 }
 
 /// The picture at any other size, each dot blended from those under it. Its rows are shared out between a
-/// few threads.
+/// few threads. The weights are worked out anew for every picture: that is about a hundredth of the work.
 fn weigh(rgb: &[u8], (width, height): (usize, usize), (to_width, to_height): (usize, usize), out: &mut [u32], stride: usize, at: (usize, usize)) {
     #[cfg(test)]
     tests::WEIGHED.set(tests::WEIGHED.get() + 1);
@@ -102,21 +115,36 @@ fn weigh(rgb: &[u8], (width, height): (usize, usize), (to_width, to_height): (us
                             *sum += value as u32 * weight;
                         }
                     }
-                    for (x, dot) in row[at.0..at.0 + to_width].iter_mut().enumerate() {
-                        let (mut red, mut green, mut blue) = (0u64, 0u64, 0u64);
-                        for (k, &weight) in across.weights[x].iter().enumerate() {
-                            let from = &line[(across.first[x] + k) * 3..][..3];
-                            red += from[0] as u64 * weight as u64;
-                            green += from[1] as u64 * weight as u64;
-                            blue += from[2] as u64 * weight as u64;
-                        }
-                        let byte = |sum: u64| ((sum + (WHOLE as u64 * WHOLE as u64) / 2) / (WHOLE as u64 * WHOLE as u64)).min(255) as u32;
-                        *dot = byte(red) << 16 | byte(green) << 8 | byte(blue);
+                    let dots = &mut row[at.0..at.0 + to_width];
+                    // The same call each time, but compiled for the number of weights: about half the work.
+                    match across.weights[0].len() {
+                        1 => blend(&line, across, 1, dots),
+                        2 => blend(&line, across, 2, dots),
+                        3 => blend(&line, across, 3, dots),
+                        4 => blend(&line, across, 4, dots),
+                        taps => blend(&line, across, taps, dots),
                     }
                 }
             });
         }
     });
+}
+
+/// One row of the window's dots, each blended from the `taps` dots of `line` under it.
+#[inline(always)]
+fn blend(line: &[u32], across: &Taps, taps: usize, dots: &mut [u32]) {
+    const ALL: u64 = WHOLE as u64 * WHOLE as u64;
+    for ((dot, &first), weights) in dots.iter_mut().zip(&across.first).zip(&across.weights) {
+        let (from, weights) = (&line[first * 3..][..taps * 3], &weights[..taps]);
+        let mut sums = [ALL / 2; 3];
+        for (from, &weight) in from.as_chunks::<3>().0.iter().zip(weights) {
+            for (sum, &value) in sums.iter_mut().zip(from) {
+                *sum += value as u64 * weight as u64;
+            }
+        }
+        let [red, green, blue] = sums.map(|sum| (sum / ALL) as u32);
+        *dot = red << 16 | green << 8 | blue;
+    }
 }
 
 #[cfg(test)]
@@ -187,6 +215,25 @@ mod tests {
                 assert_eq!(weights.iter().sum::<u32>(), WHOLE, "{from} to {to}");
                 assert!(first + weights.len() <= from, "{from} to {to}: past the picture's edge");
             }
+        }
+    }
+
+    #[test]
+    fn the_dots_are_the_ones_they_were_before_the_weights_were_evened_out() {
+        let (width, height) = (64, 36);
+        let rgb: Vec<u8> = (0..width * height * 3).map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        // Growing, and shrinking to two, three, four and more weights a dot. The sums are the older code's.
+        for (to, want) in [
+            ((150, 85), 0xe739_2970_89b8_bc21),
+            ((32, 18), 0x0213_ed83_0db2_171a),
+            ((36, 20), 0xb39d_5e26_22c4_6959),
+            ((25, 14), 0x4a9c_860e_15b6_c54d),
+            ((9, 5), 0x2eed_cc16_fb1d_83d9),
+        ] {
+            let mut out = vec![0u32; (to.0 * to.1) as usize];
+            fit(&rgb, width, height, to, &mut out, to.0 as usize, (0, 0));
+            let sum = out.iter().fold(0xcbf2_9ce4_8422_2325u64, |sum, &dot| (sum ^ dot as u64).wrapping_mul(0x100_0000_01b3));
+            assert_eq!(sum, want, "to {to:?}: {sum:#x}");
         }
     }
 
