@@ -10,6 +10,7 @@ mod probe;
 mod report;
 mod resize;
 mod share;
+mod strip;
 mod update;
 mod view;
 
@@ -32,7 +33,8 @@ const USAGE: &str = "kvmdeck: reach a computer through a PiKVM-style KVM, with n
       --clipboard YOU@FAR       share the clipboard with the far computer, like a virtual machine does: copy on
                                 one, paste on the other. FAR is the far computer itself (not the KVM), reached by
                                 ssh with no password, with kvmdeck installed there too. Remembered for next time.
-      --no-clipboard            stop sharing the clipboard, and forget the setting
+      --no-clipboard            switch that off. The box in the window's bottom edge, Share copy and paste, does
+                                the same at any time, and on again. It is remembered too.
       --picture WAY             get the picture this way and no better: h264 (the default: best first), jpeg,
                                 or stills. For when a better way misbehaves on your KVM.
       --full-title              say everything in the title bar: the picture's size, how it comes, megabits a
@@ -178,15 +180,14 @@ fn run(mut args: Vec<String>) -> Result<(), String> {
         ["view", host] => {
             // How to start the clipboard helper: given now (and remembered), or remembered from before.
             let kvm = conn::Kvm::open(host)?;
-            if no_clipboard {
-                kvm.set_clipboard(None)?;
-            } else if let Some(target) = &clipboard {
-                kvm.set_clipboard(Some(&share::over_ssh(target)?))?;
-            } else if let Some(command) = &clipboard_command {
-                kvm.set_clipboard(Some(command))?;
+            let command = clipboard.as_deref().map(share::over_ssh).transpose()?.or(clipboard_command);
+            if let Some(command) = &command {
+                kvm.set_clipboard(command)?;
             }
-            let clipboard = kvm.clipboard();
-            view::run(kvm, clipboard, skip_ways, full_title)
+            if no_clipboard || command.is_some() {
+                kvm.share_clipboard(!no_clipboard)?;
+            }
+            view::run(kvm, skip_ways, full_title)
         }
         ["update"] => update::run(),
         ["report", host] => report::run(host, type_it, &STOP),

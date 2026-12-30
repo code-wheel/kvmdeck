@@ -130,9 +130,11 @@ for _ in $(seq 1 300); do
 done
 [[ $line =~ $size ]] || { echo "one-command: no picture came from $host in 30 seconds. $(tr '\n' ' ' < "$dir/view.log")$no_key"; exit 1; }
 id=$(awk '{print $1}' <<< "$line") width=${BASH_REMATCH[1]} height=${BASH_REMATCH[2]}
-# The window at the far screen's own size, so its text can be read (a bigger screen is shown smaller).
+# The picture at the far screen's own size, so its text can be read (a bigger screen is shown smaller). The window
+# has a strip of its own under the picture (src/strip.rs), which the looks below leave out.
+strip=28
 [ "$width" -le 3840 ] && [ "$height" -le 2160 ] || { width=3840 height=2160; }
-look resize "$id" "$width" "$height"
+look resize "$id" "$width" $((height + strip))
 sleep 1
 where=$(xwininfo -id "$id")
 left=$(sed -n 's/.*Absolute upper-left X: *//p' <<< "$where") top=$(sed -n 's/.*Absolute upper-left Y: *//p' <<< "$where")

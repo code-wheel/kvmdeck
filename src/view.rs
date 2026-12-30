@@ -18,6 +18,7 @@ use winit::window::{Window, WindowId};
 
 use crate::conn::{self, Channel, Kvm};
 use crate::input::{self, Held};
+use crate::strip;
 use openh264::formats::YUVSource;
 
 /// One picture of the far screen, ready to draw: three bytes a dot, red green blue.
@@ -37,8 +38,10 @@ enum Wake {
     Back,
     /// It cannot go on, and why.
     Lost(String),
-    /// News of the shared clipboard: working, or why not.
-    Clipboard(Result<(), String>),
+    /// News of the shared clipboard: working, or why not. And which start of the helper it is news of.
+    Clipboard(u32, Result<(), String>),
+    /// Time to start the clipboard helper again, if that start of it is still the last one.
+    ShareAgain(u32),
 }
 
 #[derive(Default)]
@@ -582,12 +585,111 @@ struct App {
     dropped: Option<String>,
     /// Why it ended, when that was not the user's choice.
     ended: Option<String>,
-    /// The shared clipboard, when one is set up: working, or why not.
-    clipboard: Option<Result<(), String>>,
+    sharing: Sharing,
+    /// The mouse is on the strip's box.
+    on_the_box: bool,
     /// Say everything in the title bar, not only what is out of the ordinary.
     full_title: bool,
     /// The window has had its one chance to grow to the far screen's own size, at the first picture.
     sized_to_picture: bool,
+}
+
+/// The shared clipboard, as the window keeps it: the box in the strip, and the helper while it runs.
+struct Sharing {
+    kvm: Arc<Kvm>,
+    wake: EventLoopProxy<Wake>,
+    /// The box is ticked.
+    on: bool,
+    /// It was ticked, and which computer the far one is has never been said.
+    not_set_up: bool,
+    /// Counts the starts of the helper, so that news of an earlier one is not taken for news of this one.
+    turn: u32,
+    helper: Option<crate::share::Sharing>,
+    /// Working, or why not. None until the helper has answered.
+    news: Option<Result<(), String>>,
+    /// How many starts in a row have failed.
+    failed: u32,
+}
+
+impl Sharing {
+    fn new(kvm: Arc<Kvm>, wake: EventLoopProxy<Wake>) -> Sharing {
+        Sharing { kvm, wake, on: false, not_set_up: false, turn: 0, helper: None, news: None, failed: 0 }
+    }
+
+    /// Tick the box, or untick it. Which computer the far one is comes from the command line, once.
+    fn switch(&mut self, on: bool) {
+        self.turn += 1;
+        (self.helper, self.news, self.failed) = (None, None, 0);
+        self.not_set_up = on && self.kvm.clipboard().is_none();
+        self.on = on && !self.not_set_up;
+        if self.on {
+            self.start();
+        }
+    }
+
+    fn start(&mut self) {
+        let Some(command) = self.kvm.clipboard() else { return };
+        self.turn += 1;
+        let (turn, wake) = (self.turn, self.wake.clone());
+        let tell = move |news| {
+            wake.send_event(Wake::Clipboard(turn, news)).ok();
+        };
+        // It is an extra: if it cannot start, the window works all the same and says why.
+        match crate::share::start(&command, tell.clone()) {
+            Ok(helper) => self.helper = Some(helper),
+            Err(why) => tell(Err(why)),
+        }
+    }
+
+    /// Whether this was news of the helper that counts now.
+    fn heard(&mut self, turn: u32, news: Result<(), String>) -> bool {
+        if turn != self.turn || !self.on {
+            return false;
+        }
+        match &news {
+            Ok(()) => {
+                eprintln!("kvmdeck: clipboard shared with the far computer");
+                self.failed = 0;
+            }
+            Err(why) => {
+                if self.news.as_ref() != Some(&news) {
+                    eprintln!("kvmdeck: clipboard not shared: {why}");
+                }
+                // The far computer may only be asleep or starting up, so the box stays ticked and it is tried again.
+                self.helper = None;
+                let (wait, wake) = (try_again_after(self.failed), self.wake.clone());
+                self.failed += 1;
+                std::thread::spawn(move || {
+                    std::thread::sleep(wait);
+                    wake.send_event(Wake::ShareAgain(turn)).ok();
+                });
+            }
+        }
+        self.news = Some(news);
+        true
+    }
+
+    fn again(&mut self, turn: u32) {
+        if turn == self.turn && self.on {
+            self.start();
+        }
+    }
+
+    fn state(&self) -> strip::State<'_> {
+        match &self.news {
+            _ if self.not_set_up => strip::State::NotSetUp,
+            _ if !self.on => strip::State::Off,
+            None => strip::State::Starting,
+            Some(Ok(())) => strip::State::On,
+            Some(Err(why)) => strip::State::Failed(why),
+        }
+    }
+}
+
+/// How long to leave it before the clipboard helper is started again: 5 seconds, then twice as long each time it
+/// fails, up to 5 minutes.
+fn try_again_after(failed: u32) -> Duration {
+    Duration::from_secs((5 << failed.min(6)).min(300))
 }
 
 const BAR: u32 = 0x0020_2020;
@@ -595,8 +697,8 @@ const BAR: u32 = 0x0020_2020;
 /// The size the window grows to when the far screen's first picture comes, or None to stay as it is.
 ///
 /// The picture's own size, so that each of its dots is one of the window's and nothing is averaged away: when
-/// that is larger than the window, and fits on the screen with room left for the desktop's bars and the
-/// window's frame (a twentieth of the screen across, a tenth down). The window never shrinks by itself: a far
+/// that is larger than the window, and fits on the screen with room left for the desktop's bars, the window's
+/// frame and the strip under the picture (a twentieth of the screen across, a tenth down). The window never shrinks by itself: a far
 /// screen smaller than the window is shown larger.
 fn size_to_grow_to(window: (u32, u32), picture: (u32, u32), screen: Option<(u32, u32)>) -> Option<(u32, u32)> {
     let (across, down) = screen?;
@@ -707,7 +809,7 @@ impl App {
             trouble: self.trouble.as_deref(),
             dropped: self.dropped.is_some(),
             focused: self.focused,
-            clipboard: self.clipboard.as_ref(),
+            clipboard: self.sharing.news.as_ref(),
         };
         window.set_title(&title.text());
     }
@@ -719,8 +821,8 @@ impl App {
         self.sized_to_picture = true;
         let size = window.inner_size();
         let screen = window.current_monitor().map(|monitor| (monitor.size().width, monitor.size().height));
-        if let Some((width, height)) = size_to_grow_to((size.width, size.height), picture, screen) {
-            self.resize_window(&window, (width, height));
+        if let Some(picture) = size_to_grow_to((size.width, size.height.saturating_sub(self.strip())), picture, screen) {
+            self.resize_window(&window, picture);
         }
     }
 
@@ -734,9 +836,15 @@ impl App {
         self.resize_window(&window, picture);
     }
 
+    /// How tall the strip under the picture is on this desktop.
+    fn strip(&self) -> u32 {
+        self.window.as_ref().map_or(0, |window| strip::height(window.scale_factor()))
+    }
+
+    /// Makes the window the size at which the picture is this large, with the strip under it.
     fn resize_window(&mut self, window: &Window, (width, height): (u32, u32)) {
         // Where the size is taken at once, no word of the change may follow: place the picture for it now.
-        if window.request_inner_size(PhysicalSize::new(width, height)).is_some() {
+        if window.request_inner_size(PhysicalSize::new(width, height + self.strip())).is_some() {
             self.place_picture();
             window.request_redraw();
         }
@@ -746,7 +854,7 @@ impl App {
         let Some(window) = &self.window else { return };
         let size = window.inner_size();
         self.rect = match &self.frame {
-            Some(frame) => input::picture_rect((size.width, size.height), (frame.width, frame.height)),
+            Some(frame) => input::picture_rect((size.width, size.height.saturating_sub(self.strip())), (frame.width, frame.height)),
             None => (0, 0, 0, 0),
         };
     }
@@ -769,7 +877,37 @@ impl App {
             }
             _ => buffer.fill(BAR),
         }
+        strip::draw(&mut buffer, (size.width, size.height), window.scale_factor(), self.sharing.state(), self.on_the_box);
         buffer.present().ok();
+    }
+
+    fn redraw(&self) {
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    /// Keeps the box lit while the mouse is on it.
+    fn look_at_the_box(&mut self) {
+        let Some(window) = &self.window else { return };
+        let size = window.inner_size();
+        let now = self.cursor.is_some_and(|at| strip::on_the_box(at, (size.width, size.height), window.scale_factor()));
+        if now != self.on_the_box {
+            self.on_the_box = now;
+            self.redraw();
+        }
+    }
+
+    /// The box was clicked: share the clipboard from now on, or stop, and remember which.
+    fn click_the_box(&mut self) {
+        self.sharing.switch(!self.sharing.on);
+        if !self.sharing.not_set_up {
+            if let Err(why) = self.sharing.kvm.share_clipboard(self.sharing.on) {
+                eprintln!("kvmdeck: this is not remembered for the next window: {why}");
+            }
+        }
+        self.retitle();
+        self.redraw();
     }
 }
 
@@ -781,8 +919,10 @@ impl ApplicationHandler<Wake> for App {
         // The window carries its own icon, for the desktops that look at it, and the name a desktop entry is
         // matched by, for those that do not (see desktop.rs).
         let icon = winit::window::Icon::from_rgba(crate::desktop::ICON_RGBA.to_vec(), crate::desktop::ICON_SIZE, crate::desktop::ICON_SIZE).ok();
-        let attributes =
-            Window::default_attributes().with_title(format!("kvmdeck: {}", self.host)).with_inner_size(LogicalSize::new(1280.0, 720.0)).with_window_icon(icon);
+        let attributes = Window::default_attributes()
+            .with_title(format!("kvmdeck: {}", self.host))
+            .with_inner_size(LogicalSize::new(1280.0, 720.0 + strip::TALL))
+            .with_window_icon(icon);
         #[cfg(target_os = "linux")]
         let attributes = {
             use winit::platform::{wayland::WindowAttributesExtWayland, x11::WindowAttributesExtX11};
@@ -825,14 +965,13 @@ impl ApplicationHandler<Wake> for App {
                 self.dropped = None;
                 self.retitle();
             }
-            Wake::Clipboard(news) => {
-                match &news {
-                    Ok(()) => eprintln!("kvmdeck: clipboard shared with the far computer"),
-                    Err(why) => eprintln!("kvmdeck: clipboard not shared: {why}"),
+            Wake::Clipboard(turn, news) => {
+                if self.sharing.heard(turn, news) {
+                    self.retitle();
+                    self.redraw();
                 }
-                self.clipboard = Some(news);
-                self.retitle();
             }
+            Wake::ShareAgain(turn) => self.sharing.again(turn),
             Wake::Picture => {
                 if crate::STOP.load(Ordering::SeqCst) {
                     return self.finish(event_loop);
@@ -918,11 +1057,16 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some((position.x, position.y));
+                self.look_at_the_box();
                 if let Some(to) = self.over_picture() {
                     self.wanted_move = Some(to);
                 }
             }
-            WindowEvent::CursorLeft { .. } => self.cursor = None,
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
+                self.look_at_the_box();
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if self.on_the_box => self.click_the_box(),
             WindowEvent::MouseInput { state, button, .. } => {
                 let name = match button {
                     MouseButton::Left => "left",
@@ -983,10 +1127,9 @@ impl ApplicationHandler<Wake> for App {
 
 /// Open the window on a KVM and stay until it is closed.
 ///
-/// `clipboard`: the command that starts the clipboard helper on the far computer, when sharing is set up.
 /// `skip_ways`: how many of the better ways of getting the picture to leave untried (0: none).
 /// `full_title`: say everything in the title bar, not only what is out of the ordinary.
-pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize, full_title: bool) -> Result<(), String> {
+pub fn run(kvm: Kvm, skip_ways: usize, full_title: bool) -> Result<(), String> {
     if !kvm.knows_certificate() {
         return Err(kvm.not_known());
     }
@@ -1007,7 +1150,8 @@ pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize, full_title: bo
     let (done, channel_done) = mpsc::channel();
     std::thread::spawn(move || keep_channel(for_channel, socket, waiting, wake, done));
     let (wake, for_pictures, stop_pictures) = (event_loop.create_proxy(), shared.clone(), stop.clone());
-    std::thread::spawn(move || fetch_pictures(kvm, for_pictures, wake, stop_pictures, skip_ways));
+    let kvm_for_pictures = kvm.clone();
+    std::thread::spawn(move || fetch_pictures(kvm_for_pictures, for_pictures, wake, stop_pictures, skip_ways));
 
     let mut app = App {
         host,
@@ -1031,28 +1175,22 @@ pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize, full_title: bo
         given_up: Vec::new(),
         dropped: None,
         ended: None,
-        clipboard: None,
+        sharing: Sharing::new(kvm.clone(), event_loop.create_proxy()),
+        on_the_box: false,
         full_title,
         sized_to_picture: false,
     };
-    // The shared clipboard is an extra: if it cannot start, the window works all the same and says why.
-    let wake = event_loop.create_proxy();
-    let tell = move |news: Result<(), String>| {
-        wake.send_event(Wake::Clipboard(news)).ok();
-    };
-    if clipboard.is_none() {
+    if kvm.shares_clipboard() {
+        app.sharing.switch(true);
+    } else if kvm.clipboard().is_some() {
+        eprintln!("kvmdeck: clipboard not shared: it is switched off. The box under the picture switches it on");
+    } else {
         eprintln!("kvmdeck: clipboard not shared. To share it, open the window with: --clipboard YOU@FAR-COMPUTER");
     }
-    let _sharing = clipboard.and_then(|command| match crate::share::start(&command, tell.clone()) {
-        Ok(sharing) => Some(sharing),
-        Err(why) => {
-            tell(Err(why));
-            None
-        }
-    });
     let ran = event_loop.run_app(&mut app);
     // However the window ended, nothing may stay down on the far computer: let go, then let the channel close.
     app.let_go();
+    app.sharing.switch(false);
     stop.store(true, Ordering::SeqCst);
     drop(app.todo.take());
     // Wait for the channel to close properly, but not for ever: it may be in the middle of trying to reconnect.
@@ -1067,6 +1205,12 @@ pub fn run(kvm: Kvm, clipboard: Option<String>, skip_ways: usize, full_title: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_far_computer_that_does_not_answer_is_tried_less_and_less_often_and_never_given_up() {
+        let waits: Vec<u64> = [0, 1, 2, 5, 6, 7, 4000].iter().map(|failed| try_again_after(*failed).as_secs()).collect();
+        assert_eq!(waits, [5, 10, 20, 160, 300, 300, 300]);
+    }
 
     #[test]
     fn the_window_grows_to_a_larger_far_screens_own_size_when_it_fits() {

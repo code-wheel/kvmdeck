@@ -93,17 +93,18 @@ data on that: it counts keys never let go.
 
 ## Tests
 
-- `cargo test`: 38 unit tests, and 28 end-to-end tests that run the real program against a stand-in KVM
+- `cargo test`: 71 unit tests, and 32 end-to-end tests that run the real program against a stand-in KVM
   server on the same machine over real TLS, HTTP and WebSocket (`tests/e2e.rs`). No device needed.
 - `e2e/view-test.sh`: the window, end to end, on private hidden screens (Xvfb). Real key presses, mouse
   moves and clicks go into the real window; the stand-in writes down what reaches it; a screenshot checks
-  the picture; a second private screen stands in for the far computer's desktop. Fifteen tests. They cover:
+  the picture; a second private screen stands in for the far computer's desktop. 24 tests. They cover:
   the live picture, and stills when a KVM has no live picture; a plain key, a held key (one press, not
   many), Shift around a key; the mouse at the middle, the corners and off-centre points, a click, the
   wheel; keys and buttons let go when another window takes the keyboard; a key already down when the
   keyboard comes back; closing with a key held; a stop from outside; a sign-in that ran out; a dropped
   connection that comes back, with nothing typed before or during the drop turning up after it; the
-  shared clipboard both ways, remembered, switched off, and failing without taking the window down; and a
+  shared clipboard both ways, remembered, switched off and on by its box, tried again when the far computer
+  comes back, and failing without taking the window down; and a
   far computer that sends no picture, at the start (said so, and a key pressed in the window wakes it) and
   part-way (said so, the window goes dark, and the picture comes back by the same way); and video marked
   the way a real Comet's is, which must play steadily.
@@ -205,8 +206,10 @@ data on that: it counts keys never let go.
 5. **Shared clipboard.** *Built; tested with two private screens standing in for the two computers.*
    Copy on one computer, paste on the other, both ways, any text. A KVM has no channel for this, so the
    window starts a helper (`kvmdeck clip-agent`) on the far computer over ssh and the two ends tell each
-   other when their clipboard's text changes. At the start the near side's text wins, so the two do not
-   swap. Nothing is typed. The helper finds the far desktop by itself (checked on a real GNOME X11 desktop).
+   other when their clipboard's text changes. A strip under the picture has a box that switches it off and on
+   (`src/strip.rs`); it needs the far computer's address once, from the command line. At the start the near
+   side's text wins, so the two do not swap. Nothing is typed. The helper finds the far desktop by itself
+   (checked on a real GNOME X11 desktop).
    Not yet run between two real computers. Wayland-only far desktops may not let a helper read the
    clipboard; not tried.
 6. **Later.** Taking the keys the desktop keeps (Alt+Tab, Super) inside the window, paste text, power
