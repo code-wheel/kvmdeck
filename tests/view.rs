@@ -92,6 +92,9 @@ else:
 x.XSync(display, 0)
 "#;
 
+/// How tall the strip under the picture is (src/strip.rs, at a scale of 1).
+const STRIP: i32 = 28;
+
 /// The window under test. When it goes, the program is stopped and held test keys are let go.
 struct Window {
     child: Child,
@@ -174,12 +177,12 @@ impl Window {
         self.input(&["mousemove", "--window", &self.id, &x.to_string(), &y.to_string()]);
     }
 
-    /// Left, top, width, height of the window's inside, on the screen.
+    /// Left, top, width, height of the picture's part of the window, on the screen: its inside, less the strip.
     fn place(&self) -> (i32, i32, i32, i32) {
         let out = Command::new("xwininfo").args(["-id", &self.id]).output().expect("xwininfo is needed for this test");
         let text = String::from_utf8_lossy(&out.stdout).to_string();
         let value = |name: &str| text.lines().find_map(|l| l.trim().strip_prefix(name)).and_then(|v| v.trim().parse::<i32>().ok()).unwrap();
-        (value("Absolute upper-left X:"), value("Absolute upper-left Y:"), value("Width:"), value("Height:"))
+        (value("Absolute upper-left X:"), value("Absolute upper-left Y:"), value("Width:"), value("Height:") - STRIP)
     }
 
     fn ended(&mut self) -> Option<i32> {
@@ -388,7 +391,7 @@ fn the_window_shows_the_picture_and_carries_keys_and_mouse_and_lets_go_when_it_l
     assert!(down.is_empty(), "left down on the far computer: {down:?}");
 }
 
-/// The window's inside: width and height.
+/// The picture's part of the window: width and height.
 fn size(window: &Window) -> (i32, i32) {
     let (_, _, w, h) = window.place();
     (w, h)
@@ -420,7 +423,7 @@ fn a_far_screen_larger_than_the_window_gets_a_window_its_own_size_and_ctrl_alt_0
     assert_picture(&window);
 
     // Made smaller by hand, it stays so: the window grows by itself once only, at the first picture.
-    xdo(&["windowsize", &window.id, "700", "394"]);
+    xdo(&["windowsize", &window.id, "700", &(394 + STRIP).to_string()]);
     wait_for("the window to take the size it was given", 5, || size(&window) == (700, 394));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(size(&window), (700, 394), "a size chosen by hand must stay");
@@ -710,6 +713,99 @@ fn the_clipboard_is_shared_both_ways_like_a_virtual_machines() {
     copy(None, "not shared any more");
     std::thread::sleep(Duration::from_millis(800));
     assert_ne!(clipboard(Some(&far)), "not shared any more");
+}
+
+/// A real click on the strip's box, Share copy and paste.
+fn click_the_box(window: &Window) {
+    let (_, _, _, h) = window.place();
+    window.point(16, h + STRIP / 2);
+    window.input(&["click", "1"]);
+}
+
+/// The strip's own picture, as bytes. Keeps it too, to look at after.
+fn strip(window: &Window, name: &str) -> String {
+    let (x, y, w, h) = window.place();
+    let kept = format!("{}/strip-{name}.png", env!("CARGO_TARGET_TMPDIR"));
+    let script = "import sys, hashlib\nfrom PIL import ImageGrab\nx, y, w, h = map(int, sys.argv[1:5])\n\
+                  p = ImageGrab.grab(bbox=(x, y, x + w, y + h))\np.save(sys.argv[5])\nprint(hashlib.sha256(p.tobytes()).hexdigest())";
+    python(script, &[&x.to_string(), &(y + h).to_string(), &w.to_string(), &STRIP.to_string(), &kept])
+}
+
+#[test]
+#[ignore = "makes real mouse clicks: run it with e2e/view-test.sh"]
+fn the_box_under_the_picture_switches_the_shared_clipboard_off_and_on_and_is_remembered() {
+    let (fake, dir, far) = (Fake::start(Mode::Normal), settings(), FarDesktop::find());
+    sign_in(&fake, &dir);
+    copy(Some(&far), "old text over there");
+    copy(None, "before");
+    let window = Window::open_with(&fake, &dir, &["--clipboard-command", &far.helper()]);
+    wait_for("the clipboard to be shared", 10, || window.title().contains("clipboard shared") && clipboard(Some(&far)) == "before");
+    window.point(600, 300);
+    std::thread::sleep(Duration::from_millis(300));
+    let on = strip(&window, "on");
+
+    // Unticked, nothing goes across, either way.
+    click_the_box(&window);
+    wait_for("the title to stop speaking of the clipboard", 5, || !window.title().contains("clipboard"));
+    copy(None, "only here");
+    copy(Some(&far), "only there");
+    std::thread::sleep(Duration::from_millis(1000));
+    assert_eq!((clipboard(None).as_str(), clipboard(Some(&far)).as_str()), ("only here", "only there"));
+    window.point(600, 300);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_ne!(strip(&window, "off"), on, "the box shows that it is not ticked");
+    drop(window);
+
+    // The next window stays that way, and a tick is all it takes to share again: the far computer is still known.
+    let window = Window::open(&fake, &dir);
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(!window.title().contains("clipboard"), "switched off is remembered: {}", window.title());
+    assert_eq!(clipboard(Some(&far)), "only there");
+    click_the_box(&window);
+    wait_for("the clipboard to be shared again", 10, || window.title().contains("clipboard shared") && clipboard(Some(&far)) == "only here");
+    copy(Some(&far), "from there again");
+    wait_for("the far computer's text on this clipboard", 10, || clipboard(None) == "from there again");
+    drop(window);
+    let window = Window::open(&fake, &dir);
+    wait_for("the next window to share by itself", 10, || window.title().contains("clipboard shared"));
+
+    // The clicks were this window's own: no button and no key reached the far computer.
+    assert_eq!(kinds(&fake, "mouse_button"), Vec::<serde_json::Value>::new());
+    assert!(keys(&fake).is_empty(), "{:?}", keys(&fake));
+}
+
+#[test]
+#[ignore = "makes real mouse clicks: run it with e2e/view-test.sh"]
+fn a_tick_with_no_far_computer_set_up_says_how_to_and_the_window_goes_on() {
+    let (fake, dir) = (Fake::start(Mode::Normal), settings());
+    sign_in(&fake, &dir);
+    let window = Window::open(&fake, &dir);
+    let (_, _, _, h) = window.place();
+    window.point(16, h + STRIP / 2);
+    std::thread::sleep(Duration::from_millis(300));
+    let before = strip(&window, "not-asked");
+    window.input(&["click", "1"]);
+    wait_for("the strip to say how to set it up", 5, || strip(&window, "not-set-up") != before);
+    window.input(&["key", "a"]);
+    wait_for("KeyA down and up", 5, || keys(&fake) == vec![key("KeyA", true), key("KeyA", false)]);
+    assert_eq!(kinds(&fake, "mouse_button"), Vec::<serde_json::Value>::new());
+}
+
+#[test]
+#[ignore = "opens a window: run it with e2e/view-test.sh"]
+fn a_far_computer_that_is_not_there_at_first_is_tried_again() {
+    let (fake, dir, far) = (Fake::start(Mode::Normal), settings(), FarDesktop::find());
+    sign_in(&fake, &dir);
+    copy(None, "waiting to go across");
+    let awake = dir.join("awake");
+    let command = format!("test -e {} || {{ echo 'no route to it' >&2; exit 3; }}; exec {}", awake.display(), far.helper());
+    let window = Window::open_with(&fake, &dir, &["--clipboard-command", &command]);
+    wait_for("the title to say why", 10, || window.title().contains("clipboard not shared: no route to it"));
+    strip(&window, "failed");
+    std::fs::write(&awake, "").unwrap();
+    wait_for("the clipboard to be shared with nothing asked", 15, || {
+        window.title().contains("clipboard shared") && clipboard(Some(&far)) == "waiting to go across"
+    });
 }
 
 #[test]

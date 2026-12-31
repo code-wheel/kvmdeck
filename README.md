@@ -108,9 +108,9 @@ uses the sign-in it has.
   `kvmdeck key HOST AltLeft+Tab` or `kvmdeck key HOST MetaLeft`.
 - **The window takes the far screen's own size** when the first picture comes, if the far screen is larger
   than the window and fits on yours. Each dot of the picture is then one of the window's: the sharpest the
-  picture can be. Resized, the picture is fitted to the window, and **Ctrl+Alt+0** brings the window back to
-  the far screen's own size. That 0 is the one key the window keeps for itself: the Ctrl and Alt before it
-  still reach the far computer, pressed and let go with nothing between.
+  picture can be. Resized, the picture is fitted to the window, less the strip under it, and **Ctrl+Alt+0**
+  brings the window back to the far screen's own size. That 0 is the one key the window keeps for itself: the
+  Ctrl and Alt before it still reach the far computer, pressed and let go with nothing between.
 - **US layout.** A character it cannot type stops the whole text, so nothing goes missing quietly.
 
 ## Shared clipboard
@@ -129,9 +129,16 @@ kvmdeck starts that helper itself over ssh. For that:
 - you can `ssh you@far-computer` from here with no password (ssh keys),
 - a desktop session is running there.
 
-The setting is remembered, so next time plain `kvmdeck view HOST` shares again. `--no-clipboard` switches it
-off. The title bar says why if the clipboard cannot be shared (and `clipboard shared` when it can, with
-`--full-title`).
+That is needed once: the far computer is remembered, and next time plain `kvmdeck view HOST` shares again.
+
+**The box in the window's bottom edge, Share copy and paste,** switches it off and on at any time, and the window
+remembers which. Beside the box it says how it is going, and why if it is not working. If the far computer is
+asleep or restarts, the box stays ticked and kvmdeck keeps trying until it is back. `--no-clipboard` opens the
+window with the box not ticked.
+
+- **Text only,** up to a megabyte at a time. Pictures and files stay where they are.
+- **While the box is ticked, whatever you copy on either computer goes to the other,** a password included.
+- When sharing starts, what this computer holds goes to the far one, in place of what was on its clipboard.
 
 ## The icon
 

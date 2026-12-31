@@ -60,7 +60,8 @@ fn receive(from: &mut impl Read) -> Result<String, String> {
     String::from_utf8(text).map_err(|_| "the other end sent something that is not text".to_string())
 }
 
-/// Keeps one clipboard in step with the other end, until the pipe closes or `stop` is set.
+/// Keeps one clipboard in step with the other end, until the pipe closes or `stop` is set. From then on nothing
+/// the other end still says is taken, and its pipe is let go, which ends the helper.
 ///
 /// `tells_first`: this end tells the other what it holds at the start. The window's end does. The helper's
 /// end does not: if both did, the two clipboards would just swap.
@@ -86,6 +87,9 @@ pub fn keep_in_step(
     std::thread::spawn(move || {
         while let Ok(text) = receive(&mut from) {
             let mut state = for_reader.lock().unwrap();
+            if reader_stop.load(Ordering::SeqCst) {
+                break;
+            }
             if text != state.agreed {
                 state.board.put(&text);
                 state.agreed = text;
@@ -168,11 +172,12 @@ pub fn ssh_address(target: &str) -> Result<&str, String> {
 }
 
 /// The command that starts the helper on the far computer over ssh. It must be signed in to without a
-/// password (ssh keys), and kvmdeck must be installed there.
+/// password (ssh keys), and kvmdeck must be installed there. A connection that goes quiet for half a minute
+/// (the far computer asleep, or off the network) is given up, so that the window hears of it.
 pub fn over_ssh(target: &str) -> Result<String, String> {
     let target = ssh_address(target)?;
     Ok(format!(
-        "ssh -o BatchMode=yes -o ConnectTimeout=5 {target} 'command -v kvmdeck >/dev/null && exec kvmdeck clip-agent; exec \"$HOME/.local/bin/kvmdeck\" clip-agent'"
+        "ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 {target} 'command -v kvmdeck >/dev/null && exec kvmdeck clip-agent; exec \"$HOME/.local/bin/kvmdeck\" clip-agent'"
     ))
 }
 
@@ -181,11 +186,14 @@ pub struct Sharing {
     child: Child,
     /// Set when the window itself ends the sharing, so its end is not reported as a fault.
     closing: Arc<AtomicBool>,
+    /// Stops this end. Ending the child is not enough: it can be a shell, and what it started lives on with the pipe.
+    stop: Arc<AtomicBool>,
 }
 
 impl Drop for Sharing {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::SeqCst);
+        self.stop.store(true, Ordering::SeqCst);
         self.child.kill().ok();
         self.child.wait().ok();
     }
@@ -203,11 +211,15 @@ pub fn start(command: &str, tell: impl Fn(Result<(), String>) + Send + 'static) 
         .map_err(|e| format!("cannot start the clipboard helper: {e}"))?;
     let (to, from, mut complaints) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let closing = Arc::new(AtomicBool::new(false));
-    let window_closing = closing.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (window_closing, stop_here) = (closing.clone(), stop.clone());
     std::thread::spawn(move || {
         let mut from = BufReader::new(from);
         let mut first = String::new();
         from.read_line(&mut first).ok();
+        if window_closing.load(Ordering::SeqCst) {
+            return;
+        }
         if first.trim_end() != HELLO {
             // Whatever the command said on its way out is the best reason there is.
             let mut said = String::new();
@@ -218,7 +230,7 @@ pub fn start(command: &str, tell: impl Fn(Result<(), String>) + Send + 'static) 
         match desktop() {
             Ok(board) => {
                 tell(Ok(()));
-                keep_in_step(board, from, to, true, LOOK_EVERY, Arc::new(AtomicBool::new(false)));
+                keep_in_step(board, from, to, true, LOOK_EVERY, stop_here);
                 if !window_closing.load(Ordering::SeqCst) {
                     tell(Err("the helper on the far computer went away".into()));
                 }
@@ -226,7 +238,7 @@ pub fn start(command: &str, tell: impl Fn(Result<(), String>) + Send + 'static) 
             Err(why) => tell(Err(why)),
         }
     });
-    Ok(Sharing { child, closing })
+    Ok(Sharing { child, closing, stop })
 }
 
 #[cfg(test)]
@@ -261,14 +273,22 @@ mod tests {
 
     /// Two ends joined by a pipe, as the window and the helper are. Returns their clipboards.
     fn joined(here: &str, there: &str) -> (Pretend, Pretend) {
+        let (here, there, _) = joined_until(here, there);
+        (here, there)
+    }
+
+    /// The same, with what stops the window's end.
+    fn joined_until(here: &str, there: &str) -> (Pretend, Pretend, Arc<AtomicBool>) {
+        let stop = Arc::new(AtomicBool::new(false));
         let (here, there) = (Pretend::holding(here), Pretend::holding(there));
         let (a, b) = UnixStream::pair().unwrap();
         let fast = Duration::from_millis(10);
         let (board, from, to) = (here.clone(), a.try_clone().unwrap(), a);
-        std::thread::spawn(move || keep_in_step(board, from, to, true, fast, Arc::new(AtomicBool::new(false))));
+        let stop_here = stop.clone();
+        std::thread::spawn(move || keep_in_step(board, from, to, true, fast, stop_here));
         let (board, from, to) = (there.clone(), b.try_clone().unwrap(), b);
         std::thread::spawn(move || keep_in_step(board, from, to, false, fast, Arc::new(AtomicBool::new(false))));
-        (here, there)
+        (here, there, stop)
     }
 
     fn settle() {
@@ -295,6 +315,19 @@ mod tests {
         here.copy("and back again");
         settle();
         assert_eq!(there.now(), "and back again");
+    }
+
+    #[test]
+    fn once_stopped_nothing_goes_across_either_way_though_the_other_end_is_still_there() {
+        let (here, there, stop) = joined_until("shared", "");
+        settle();
+        assert_eq!(there.now(), "shared");
+        stop.store(true, Ordering::SeqCst);
+        there.copy("only there");
+        settle();
+        here.copy("only here");
+        settle();
+        assert_eq!((here.now().as_str(), there.now().as_str()), ("only here", "only there"));
     }
 
     #[test]

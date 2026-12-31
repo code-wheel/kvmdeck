@@ -242,14 +242,25 @@ impl Kvm {
         fs::read_to_string(self.dir.join(format!("{}.clipboard", self.filed))).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
     }
 
-    /// Remember (or, with None, forget) how to start the clipboard helper for this KVM.
-    pub fn set_clipboard(&self, command: Option<&str>) -> Result<(), String> {
-        match command {
-            Some(command) => self.keep(&format!("{}.clipboard", self.filed), command),
-            None => {
-                fs::remove_file(self.dir.join(format!("{}.clipboard", self.filed))).ok();
-                Ok(())
-            }
+    /// Remember how to start the clipboard helper for this KVM.
+    pub fn set_clipboard(&self, command: &str) -> Result<(), String> {
+        self.keep(&format!("{}.clipboard", self.filed), command)
+    }
+
+    /// Is the clipboard to be shared when a window opens? Yes once it is set up, until it is switched off.
+    pub fn shares_clipboard(&self) -> bool {
+        self.clipboard().is_some() && !self.dir.join(format!("{}.clipboard-off", self.filed)).exists()
+    }
+
+    /// Switch the sharing on or off, and remember it. How to start the helper is kept either way.
+    pub fn share_clipboard(&self, on: bool) -> Result<(), String> {
+        let name = format!("{}.clipboard-off", self.filed);
+        if !on {
+            return self.keep(&name, "off\n");
+        }
+        match fs::remove_file(self.dir.join(&name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("cannot remove {name}: {e}")),
+            _ => Ok(()),
         }
     }
 
