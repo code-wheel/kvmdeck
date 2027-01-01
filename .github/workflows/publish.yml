@@ -27,6 +27,8 @@ jobs:
         run: test "v$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])")" = "$GITHUB_REF_NAME"
       - name: The Rust this project is built with
         run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy && rustup default 1.100.0
+      - name: nasm, for the video decoder's faster code (without it that code is left out, and nothing says so)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends nasm
       - name: Build
         run: KVMDECK_COMMIT=$(git rev-parse --short HEAD) cargo build --release --locked
       - name: The build runs and names itself
