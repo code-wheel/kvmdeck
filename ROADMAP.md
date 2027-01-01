@@ -213,8 +213,8 @@ data on that: it counts keys never let go.
    Not yet run between two real computers. Wayland-only far desktops may not let a helper read the
    clipboard; not tried.
 6. **Later.** Taking the keys the desktop keeps (Alt+Tab, Super) inside the window, paste text, power
-   buttons, two-step sign-in, more than one KVM, a real PiKVM to test against, packaging, and tests that
-   run on every push.
+   buttons, two-step sign-in, a real PiKVM to test against, packaging, and more than one KVM: the sign-in,
+   certificate and clipboard setting are already kept per KVM, but two real ones have not been tried.
 
 ## Known gaps
 

@@ -7,7 +7,7 @@
   "version": "python3 -c \"import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])\"",
   "tag": "v{version}",
   "versions": ["Cargo.toml"],
-  "sawbuck": "0.2.16",
+  "sawbuck": "0.4.8",
   "preflight": [
     {"what": "formatting and lint", "run": "cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings"},
     {"what": "the unit tests, and the end-to-end tests against a stand-in KVM", "run": "cargo test --locked"},
